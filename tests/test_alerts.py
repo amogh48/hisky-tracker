@@ -218,7 +218,7 @@ class WhichFlightDropped(unittest.TestCase):
         self.db = store.open_database(Path(":memory:"))
         self.addCleanup(self.db.close)
 
-    def check(self, out, back, config=CONFIG, handled=True):
+    def check(self, out, back, config=CONFIG, handled=True, when=NOW):
         """Run a check and return its alerts."""
         legs = [
             {
@@ -227,7 +227,7 @@ class WhichFlightDropped(unittest.TestCase):
             }
             for leg in (out, back)
         ]
-        check_id = store.save_check(self.db, config, NOW, FareCalendar(*legs))
+        check_id = store.save_check(self.db, config, when, FareCalendar(*legs))
         fares = store.without_rejected(
             FareCalendar(*legs), store.open_rejections(self.db)
         )
@@ -278,12 +278,12 @@ class WhichFlightDropped(unittest.TestCase):
         (alert,) = self.check({5: 303}, {12: 260})
         self.assertIn("Only the Apr 12 return dropped: €260.00, was €300.00", alert.detail)
 
-    def test_an_expired_rejection_is_not_counted_as_another_drop(self):
+    def test_a_reminder_is_not_counted_as_another_drop(self):
         self.check({5: 303, 19: 303}, {12: 300, 26: 300})
         self.check({5: 303, 19: 303}, {12: 252, 26: 300})
-        early = NOW - timedelta(hours=25)
-        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, early)
-        drop, recheck = self.check({5: 303, 19: 303}, {12: 252, 26: 290})
+        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, NOW)
+        later = NOW + timedelta(hours=25)
+        drop, recheck = self.check({5: 303, 19: 303}, {12: 252, 26: 290}, when=later)
         self.assertIn("Only the Apr 26 return dropped", drop.detail)
         self.assertIn("Recheck", recheck.text)
 

@@ -34,9 +34,12 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - Neither the rejected price nor the hand-entered one counts toward monthly lows, the
   overall low, target alerts or the price history. Use `with_booking_prices` only for
   lists of trips, and `without_rejected` for everything else.
-- A rejection covers one flight at one price. It ends when the calendar changes, when
-  the user takes it back, or at the first successful check after 24 hours. That last
-  case sends one recheck alert, and then the price counts again.
+- A rejection covers one flight at one price. It ends only when the calendar changes or
+  the user takes it back. After 24 hours there's one reminder to look again, and the
+  price stays rejected. It used to count again by itself, so one missed reminder let a
+  wrong price hide real drops.
+- `expired` in `end_reason` means that the user rejected the same price again after the
+  reminder, and a newer row took over.
 - A wrong price can be gone before the user rejects it. `reject --was PRICE` rejects it
   afterwards. Only suggest an earlier price, never reject it automatically: it may have
   been real.

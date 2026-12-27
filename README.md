@@ -78,9 +78,14 @@ The flight's trips stay in the lists at your price, labeled "checked by hand" wi
 date. If you leave the price out, they are listed last, with "price unknown". Neither
 price counts towards lows, alerts or the price history.
 
-This lasts for 24 hours, or until the calendar shows something else for that flight. If the price is still there at the first check after
-24 hours, you get one alert to recheck it, and it counts again unless you reject it
-again. The saved history always keeps the original price.
+This lasts until the calendar shows something else for that flight. If the price is still
+there after 24 hours, you get one reminder to look again:
+
+- Still wrong? Do nothing, and it stays rejected. Reject it again if you want your newer
+  price and date in the lists, and another reminder a day later.
+- Does HiSky now charge that price? Take the rejection back, as shown below.
+
+The saved history always keeps the original price.
 
 If the calendar has already changed, add the wrong price it showed. Otherwise that price
 stays the lowest on record, and can hide a real drop:

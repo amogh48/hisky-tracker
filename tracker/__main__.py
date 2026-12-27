@@ -66,7 +66,7 @@ def main() -> int:
     )
     reject = commands.add_parser(
         "reject",
-        help="ignore a flight's calendar price for a day, or until it changes",
+        help="ignore a flight's calendar price until it changes",
     )
     unreject = commands.add_parser("unreject", help="take a rejection back")
     for command in (reject, unreject):
@@ -290,8 +290,8 @@ def run_reject(
         price = run.price_cents
         print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
         if run.next_check_id is None:
-            print("It won't count for 24 hours, or until the calendar shows something else.")
-            print("If it's still there after that, you'll get one alert to recheck it.")
+            print("It won't count until the calendar shows something else.")
+            print("If it's still there after 24 hours, you'll get one reminder.")
         else:
             print("The calendar has changed since, so this only corrects the lows.")
         other = store.last_counted_run(store.price_runs(database, direction, day), price)
@@ -339,7 +339,7 @@ def print_rejections(rejections: list[sqlite3.Row]) -> None:
         print(
             f"Rejected: {row['direction']} on {_day(day)}, calendar price "
             f"{_money(row['price_cents'])}{_booking_note(row['booking_price_cents'])}"
-            f", until {store.rejection_expires(row).astimezone():%b %d, %H:%M}"
+            f", rejected on {_local_time(row['rejected_at'])}"
         )
 
 

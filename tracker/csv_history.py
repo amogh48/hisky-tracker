@@ -270,7 +270,7 @@ def _end_if_outdated(database: sqlite3.Connection, number: int) -> None:
         "SELECT * FROM rejected_fares WHERE id = ?", (number,)
     ).fetchone()
     for check in database.execute(
-        "SELECT id, checked_at, price_cents FROM checks LEFT JOIN fares"
+        "SELECT id, price_cents FROM checks LEFT JOIN fares"
         " ON check_id = id AND direction = ? AND flight_date = ?"
         " WHERE id >= ? ORDER BY id",
         (
@@ -279,8 +279,7 @@ def _end_if_outdated(database: sqlite3.Connection, number: int) -> None:
             rejection["first_check_id"],
         ),
     ).fetchall():
-        checked_at = datetime.fromisoformat(check["checked_at"])
-        reason = store.why_rejection_ends(rejection, check["price_cents"], checked_at)
+        reason = store.why_rejection_ends(rejection, check["price_cents"])
         if reason:
             database.execute(
                 "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ?"

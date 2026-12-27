@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -230,7 +230,7 @@ class RejectingPrices(unittest.TestCase):
                         else [],
                     )
 
-    def test_after_24_hours_it_asks_once_for_a_recheck(self):
+    def test_after_24_hours_it_reminds_once_and_stays_rejected(self):
         self.check(may(30300))
         self.check(may(24700))
         self.reject()
@@ -243,7 +243,12 @@ class RejectingPrices(unittest.TestCase):
         self.assertEqual(self.check(may(24700), hours=24, shown=False), recheck)
         self.assertEqual(self.check(may(24700), hours=25), recheck)
         self.assertEqual(self.check(may(24700), hours=36), [])
-        self.assertEqual(self.month_low(), 54700)  # trusted again
+        # Missing the reminder doesn't make the wrong price count.
+        self.assertEqual(self.month_low(), 70000)
+        self.assertEqual(
+            self.check(may(30300, other_outbound=28000), hours=48),
+            ["May new overall low €580.00 (May 7 → 12), was €603.00"],
+        )
 
     def test_a_recheck_never_hides_a_real_drop_in_the_same_check(self):
         self.check(may(30300))
@@ -261,7 +266,7 @@ class RejectingPrices(unittest.TestCase):
         self.check(may(24700))
         self.reject()
         self.assertEqual(self.check(may(30300), hours=30), [])
-        # Expired and unshown, then corrected: nothing left to recheck.
+        # Reminder not shown, then the price was corrected: nothing left to recheck.
         self.check(may(24700), hours=31)
         self.reject(hours=31)
         self.check(may(24700), hours=60, shown=False)
@@ -282,7 +287,8 @@ class RejectingPrices(unittest.TestCase):
         self.reject()
         self.check(may(24700), hours=25)
         self.reject(hours=26)
-        # The check that asked for the recheck no longer counts either.
+        (row,) = store.open_rejections(self.db)
+        self.assertEqual(row["first_check_id"], 3)  # it took over from the first one
         self.assertEqual(
             self.check(may(24700, other_outbound=28000), hours=30),
             ["May new overall low €580.00 (May 7 → 12), was €603.00"],
@@ -300,14 +306,14 @@ class RejectingPrices(unittest.TestCase):
             found, [(n, leg) for n in checks for leg in (store.OUTBOUND, store.INBOUND)]
         )
 
-    def test_reject_expire_and_reject_again_gives_one_history_row_each(self):
+    def test_rejecting_again_after_each_reminder_gives_one_history_row_each(self):
         self.check(may(30300))
         self.check(may(24700))
         for day in range(3):
             self.reject(hours=25 * day)
             self.check(may(24700), hours=25 * day + 12)
-            self.check(may(24700), hours=25 * day + 24.5)  # expires here
-            self.assertEqual(store.open_rejections(self.db), [])
+            self.check(may(24700), hours=25 * day + 24.5)  # reminds here
+            self.assertEqual(len(store.open_rejections(self.db)), 1)
             self.assert_one_history_row_per_check_and_direction()
         spans = self.db.execute(
             "SELECT first_check_id, ended_check_id FROM rejected_fares ORDER BY id"
@@ -323,7 +329,7 @@ class RejectingPrices(unittest.TestCase):
         self.reject(hours=2)
         store.unreject_fare(self.db, store.OUTBOUND, MAY_5)  # taken back
         self.reject(hours=3)
-        self.check(may(24700), hours=28)  # expired
+        self.check(may(24700), hours=28)  # reminder
         self.reject(hours=28)
         store.unreject_fare(self.db, store.OUTBOUND, MAY_5)
         self.reject(hours=29)
@@ -504,6 +510,7 @@ class RejectedTripsStayListed(unittest.TestCase):
             contextlib.redirect_stdout(output),
         ):
             clock.now.return_value = NOW + timedelta(hours=12)
+            clock.fromisoformat = datetime.fromisoformat
             commands.run_check(config)
         show.assert_not_called()
         self.assertIn("134 trips fit. Cheapest calendar price: EUR 602.98", output.getvalue())
@@ -511,7 +518,13 @@ class RejectedTripsStayListed(unittest.TestCase):
 
     def test_your_price_is_dropped_when_the_rejection_ends(self):
         self.reject(30299)
-        self.save(real_schedule(), hours=24)  # expired: the calendar counts again
+        self.save(real_schedule(), hours=48)
+        self.assertIn(
+            "checked by hand Dec 27, 2026 (out)",
+            {trip.price_source for trip in self.listed()},
+        )
+        self.save(real_schedule(may_21=25000), hours=49)
+        self.assertEqual(store.open_rejections(self.db), [])
         self.assertEqual(self.listed()[0].total_cents, 54698)
         self.assertEqual({trip.price_source for trip in self.listed()}, {"calendar"})
 
@@ -570,7 +583,7 @@ class RejectCommand(unittest.TestCase):
             text = run("history", "2027-05-05")[1]
             self.assertEqual(text.count("rejected (booking page: EUR 302.99)"), 2)
             self.assertRegex(
-                run("check", fares=may(24700))[1], r"Rejected: JFK-OTP .* until \w+ \d+"
+                run("check", fares=may(24700))[1], r"Rejected: JFK-OTP .* rejected on 20"
             )
             self.assertIn("counts again", run("unreject", "out", "2027-05-05")[1])
             run("check", fares=may(30299))

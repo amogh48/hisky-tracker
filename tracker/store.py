@@ -8,8 +8,10 @@ alerts: the news you were shown. checks.handled is 1 once a check's news was sho
         or if it had none.
 rejected_fares: calendar prices you found to be wrong. One applies from the check
         where that price first appeared until just before ended_check_id. It ends when
-        the calendar shows something else (changed), after a day (expired), or when
-        you take it back (unrejected). The rows in fares are never changed.
+        the calendar shows something else (changed), when you reject the same price
+        again after its reminder (expired, and a new row takes over), or when you take
+        it back (unrejected). Time alone never ends it. The rows in fares are never
+        changed.
 """
 
 import sqlite3
@@ -31,7 +33,7 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "fares.db"
 OUTBOUND = "JFK-OTP"
 INBOUND = "OTP-JFK"
 
-REJECTION_LASTS = timedelta(hours=24)
+RECHECK_AFTER = timedelta(hours=24)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS checks (
@@ -106,6 +108,7 @@ class PriceRun:
     rejected: bool
     first_check_id: int
     first_checked_at: str
+    last_check_id: int
     next_check_id: int | None  # the check that found something else, if any
 
 
@@ -183,7 +186,7 @@ def save_check(
                 ],
             )
         if calendar is not None:
-            _end_old_rejections(database, check_id, checked_at, calendar)
+            _end_old_rejections(database, check_id, calendar)
     return check_id
 
 
@@ -204,15 +207,22 @@ def price_runs(
         (direction, day.isoformat()),
     )
     groups = [
-        (price, bool(is_rejected), next(group))
+        (price, bool(is_rejected), list(group))
         for (price, is_rejected), group in groupby(
             rows, key=lambda row: (row["price_cents"], row["is_rejected"])
         )
     ]
-    next_ids = [first["check_id"] for *_, first in groups[1:]] + [None]
+    next_ids = [checks[0]["check_id"] for *_, checks in groups[1:]] + [None]
     return [
-        PriceRun(price, rejected, first["check_id"], first["checked_at"], next_id)
-        for (price, rejected, first), next_id in zip(groups, next_ids)
+        PriceRun(
+            price,
+            rejected,
+            first_check_id=checks[0]["check_id"],
+            first_checked_at=checks[0]["checked_at"],
+            last_check_id=checks[-1]["check_id"],
+            next_check_id=next_id,
+        )
+        for (price, rejected, checks), next_id in zip(groups, next_ids)
     ]
 
 
@@ -244,6 +254,7 @@ def reject_fare(
     """Reject the latest calendar price for a flight, or an earlier one ("was").
 
     The price may have been wrong for several checks, so the whole run is rejected.
+    Once a reminder is due, rejecting the price again records your newer look at it.
     """
     runs = price_runs(database, direction, day)
     if was is None:
@@ -264,13 +275,33 @@ def reject_fare(
         run = last_counted_run(runs, was)
         if run is None and all(run.price_cents != was for run in runs):
             raise RejectError(f"no check found that {direction} price for {day}")
+    renewed = None
     if run is None or run.rejected:
-        raise RejectError(
-            "that price is already rejected (to change your booking price,"
-            " unreject it first)"
+        renewed = next(
+            (
+                row
+                for row in open_rejections(database)
+                if (row["direction"], row["flight_date"]) == (direction, day.isoformat())
+                and was in (None, row["price_cents"])
+                and rejected_at >= recheck_due(row)
+            ),
+            None,
         )
+        if renewed is None:
+            raise RejectError(
+                "that price is already rejected (to change your booking price,"
+                " unreject it first)"
+            )
+        run = replace(runs[-1], first_check_id=runs[-1].last_check_id)
 
     with database:
+        if renewed:
+            # The new row takes over at the latest check, so they never overlap.
+            database.execute(
+                "UPDATE rejected_fares SET ended_check_id = ?, end_reason = 'expired'"
+                " WHERE id = ?",
+                (run.first_check_id, renewed["id"]),
+            )
         database.execute(
             "INSERT INTO rejected_fares (direction, flight_date, price_cents,"
             " booking_price_cents, rejected_at, first_check_id, ended_check_id,"
@@ -319,31 +350,36 @@ def unreject_fare(
     return row["price_cents"]
 
 
-def rejection_expires(rejection: sqlite3.Row) -> datetime:
-    return datetime.fromisoformat(rejection["rejected_at"]) + REJECTION_LASTS
+def recheck_due(rejection: sqlite3.Row) -> datetime:
+    return datetime.fromisoformat(rejection["rejected_at"]) + RECHECK_AFTER
 
 
 def rejections_to_recheck(
     database: sqlite3.Connection, check_id: int
 ) -> list[sqlite3.Row]:
-    """Expired rejections you haven't been told about yet.
+    """Rejections in force for a day that you haven't been reminded about yet.
 
     They come up until a check that worked is handled, so a notification that
     couldn't be shown is tried again.
     """
-    return database.execute(
-        """
-        SELECT * FROM rejected_fares AS rejected
-        WHERE end_reason = 'expired' AND ended_check_id <= :check_id
-          AND NOT EXISTS (
-              SELECT 1 FROM checks
-              WHERE result = 'ok' AND handled = 1
-                AND id >= rejected.ended_check_id AND id < :check_id
-          )
-        ORDER BY flight_date, direction
-        """,
-        {"check_id": check_id},
-    ).fetchall()
+    due = []
+    for row in open_rejections(database):
+        # Times are saved in UTC in one format, so they sort as text.
+        since = recheck_due(row).isoformat(timespec="seconds")
+        first_to_remind = database.execute(
+            """
+            SELECT EXISTS (SELECT 1 FROM checks WHERE id = :id AND checked_at >= :since)
+               AND NOT EXISTS (
+                   SELECT 1 FROM checks
+                   WHERE result = 'ok' AND handled = 1
+                     AND id < :id AND checked_at >= :since
+               )
+            """,
+            {"id": check_id, "since": since},
+        ).fetchone()[0]
+        if first_to_remind:
+            due.append(row)
+    return due
 
 
 def open_rejections(database: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -398,27 +434,20 @@ def with_booking_prices(
     return listed
 
 
-def why_rejection_ends(
-    rejection: sqlite3.Row, price_cents: int | None, checked_at: datetime
-) -> str | None:
+def why_rejection_ends(rejection: sqlite3.Row, price_cents: int | None) -> str | None:
     """Whether a check that found this price ends a rejection, and why."""
-    if price_cents != rejection["price_cents"]:
-        return "changed"
-    if checked_at >= rejection_expires(rejection):
-        return "expired"
-    return None
+    return "changed" if price_cents != rejection["price_cents"] else None
 
 
 def _end_old_rejections(
     database: sqlite3.Connection,
     check_id: int,
-    checked_at: datetime,
     calendar: FareCalendar,
 ) -> None:
     for row in open_rejections(database):
         fares = calendar.outbound if row["direction"] == OUTBOUND else calendar.inbound
         fare = fares.get(date.fromisoformat(row["flight_date"]))
-        reason = why_rejection_ends(row, fare and fare.price_cents, checked_at)
+        reason = why_rejection_ends(row, fare and fare.price_cents)
         if reason:
             database.execute(
                 "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ?"

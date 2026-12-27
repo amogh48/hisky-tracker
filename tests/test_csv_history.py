@@ -64,6 +64,7 @@ class TemporaryFiles(unittest.TestCase):
             contextlib.redirect_stderr(output),
         ):
             clock.now.return_value = when
+            clock.fromisoformat = datetime.fromisoformat
             result = commands.run_check(CONFIG)
         return result, show.call_args and show.call_args.args, output.getvalue()
 
@@ -428,7 +429,7 @@ class RejectionsInCsv(TemporaryFiles):
         self.assertEqual(row["booking_price_cents"], 31000)
 
     def test_a_rejection_the_file_still_has_open_ends_where_it_should(self):
-        for price, hours, reason in ((30300, 12, "changed"), (24700, 30, "expired")):
+        for price, hours, reason in ((30300, 12, "changed"), (24700, 30, None)):
             with self.subTest(reason):
                 self.delete_files()
                 self.check(24700, 0)
