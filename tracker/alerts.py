@@ -6,7 +6,7 @@ its news comes up again next time, as long as it's still true.
 """
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from . import store
@@ -15,11 +15,14 @@ from .pairs import Trip, cheapest_by_month
 from .source import FareCalendar
 
 
+MAX_SAME_PRICE = 3  # name this many other date pairs, and count them beyond that
+
+
 @dataclass(frozen=True)
 class Alert:
     kind: str  # "price", "new_dates" or "failures"
     text: str
-    detail: str = ""  # extra information for the log
+    detail: str = ""  # for the log, and the notification if there's room
     month: str | None = None
     total_cents: int | None = None
     target_cents: int | None = None  # set when the price is below your target
@@ -52,10 +55,16 @@ def find_alerts(
     if best and not (lows and best.total_cents < min(lows.values())):
         best = None
 
+    before = store.last_prices(database, check_id)
+    # A price to recheck isn't a drop: it has been there for a day.
+    for row in store.rejections_to_recheck(database, check_id):
+        before.pop((row["direction"], row["flight_date"]), None)
     prices = []
     for month, trip in cheapest_by_month(trips).items():
         alert = _price_alert(database, config, history, lows.get(month), trip, best)
         if alert:
+            detail = _explain_price(trip, trips, calendar, before)
+            alert = replace(alert, detail=detail)
             drop = lows.get(month, trip.total_cents) - trip.total_cents
             prices.append((trip is not best, -drop, month, alert))
     alerts = [alert for *_, alert in sorted(prices, key=lambda item: item[:3])]
@@ -166,6 +175,61 @@ def _price_alert(
         total_cents=total,
         target_cents=target if below_target else None,
     )
+
+
+def _explain_price(
+    trip: Trip,
+    trips: list[Trip],
+    calendar: FareCalendar,
+    before: dict[tuple[str, str], int],
+) -> str:
+    """Which flight to check on HiSky, and other dates at the same price.
+
+    A flight that drops while no other does is worth a closer look: the first wrong
+    prices in the calendar looked like that.
+    """
+    dropped = {
+        (direction, day)
+        for direction, fares in (
+            (store.OUTBOUND, calendar.outbound),
+            (store.INBOUND, calendar.inbound),
+        )
+        for day, fare in fares.items()
+        if not fare.sold_out
+        and fare.price_cents < before.get((direction, day.isoformat()), 0)
+    }
+    changes = []
+    for name, direction, fare in (
+        ("outbound", store.OUTBOUND, trip.outbound),
+        ("return", store.INBOUND, trip.inbound),
+    ):
+        if (direction, fare.flight_date) in dropped:
+            dropped.remove((direction, fare.flight_date))
+            was = before[direction, fare.flight_date.isoformat()]
+            changes.append(
+                f"{_day(fare.flight_date)} {name} dropped: "
+                f"{euros(fare.price_cents)}, was {euros(was)}"
+            )
+
+    sentences = changes
+    if len(changes) == 1 and not dropped:
+        sentences = [f"Only the {changes[0]}"]
+    elif changes and dropped:
+        flights = "flight" if len(dropped) == 1 else "flights"
+        sentences = [*changes, f"{len(dropped)} other {flights} dropped too"]
+
+    same = [
+        _date_range(other.outbound.flight_date, other.inbound.flight_date)
+        for other in trips
+        if other.month == trip.month
+        and other.total_cents == trip.total_cents
+        and other is not trip
+    ]
+    if len(same) > MAX_SAME_PRICE:
+        sentences = [*sentences, f"Also {len(same)} other date pairs"]
+    elif same:
+        sentences = [*sentences, f"Also {', '.join(same)}"]
+    return ". ".join(sentences)
 
 
 def _target_is_news(

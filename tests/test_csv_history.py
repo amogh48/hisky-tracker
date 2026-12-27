@@ -98,7 +98,7 @@ class CsvHistory(TemporaryFiles):
         self.assertEqual(result, 0)
         title, text, _ = message  # one notification, with the news first
         self.assertEqual(title, "HiSky: 1 fare update")
-        self.assertRegex(text, r"^Apr new overall low €550\.00.*\nCouldn't update the CSV history")
+        self.assertRegex(text, r"^Apr new overall low €550\.00.*\n.*\nCouldn't update the CSV")
         self.assertIn("Couldn't update the CSV history", output)
         self.assertEqual(self.december.read_bytes(), before)
         self.assertEqual(list(self.folder.glob("*.tmp")), [])

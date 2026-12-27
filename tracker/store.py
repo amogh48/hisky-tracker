@@ -429,6 +429,26 @@ def target_alerts(
     ).fetchall()
 
 
+def last_prices(
+    database: sqlite3.Connection, before_check: int
+) -> dict[tuple[str, str], int]:
+    """Each flight's latest price in earlier handled checks, minus rejected ones."""
+    # With MAX, SQLite takes the other columns from the row that has the maximum.
+    rows = database.execute(
+        f"""
+        SELECT direction, flight_date, price_cents, MAX(check_id)
+        FROM fares JOIN checks ON checks.id = fares.check_id
+        WHERE checks.result = 'ok' AND handled = 1 AND checks.id < ?
+          AND fares.result = 'fare_found' AND NOT EXISTS (
+              SELECT 1 FROM rejected_fares AS rejected WHERE {REJECTION_COVERS_FARE}
+          )
+        GROUP BY direction, flight_date
+        """,
+        (before_check,),
+    )
+    return {(row["direction"], row["flight_date"]): row["price_cents"] for row in rows}
+
+
 def dates_never_on_sale(
     database: sqlite3.Connection, before_check: int
 ) -> set[tuple[str, str]]:

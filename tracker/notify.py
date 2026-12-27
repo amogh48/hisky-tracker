@@ -36,7 +36,10 @@ def build_message(alerts: list[Alert], test: bool = False) -> tuple[str, str, st
         title = f"TEST - {title}"
 
     lines = [alert.text for alert in alerts[:MAX_LINES]]
-    if len(alerts) > len(lines):
+    # Use the room that's left to explain the main news. A list of dates is too long.
+    if len(lines) < MAX_LINES and alerts[0].detail and alerts[0].kind != "new_dates":
+        lines.insert(1, alerts[0].detail)
+    if len(alerts) > MAX_LINES:
         # No "+N more": the notification centre may show only the first line.
         small_print = f"All {len(alerts)} are in alerts.log. {small_print}"
     return title, "\n".join(lines), small_print
