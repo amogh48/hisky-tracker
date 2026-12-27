@@ -7,8 +7,9 @@ fares:  one row per check, direction and date in your travel window. "result" is
 alerts: the news you were shown. checks.handled is 1 once a check's news was shown,
         or if it had none.
 rejected_fares: calendar prices you found to be wrong. One applies from the check
-        where that price first appeared until ended_check_id, the first check where
-        the calendar showed something else. The rows in fares are never changed.
+        where that price first appeared until just before ended_check_id. It ends when
+        the calendar shows something else (changed), after a day (expired), or when
+        you take it back (unrejected). The rows in fares are never changed.
 """
 
 import sqlite3
@@ -28,6 +29,8 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "fares.db"
 
 OUTBOUND = "JFK-OTP"
 INBOUND = "OTP-JFK"
+
+REJECTION_LASTS = timedelta(hours=24)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS checks (
@@ -69,7 +72,8 @@ CREATE TABLE IF NOT EXISTS rejected_fares (
     booking_price_cents INTEGER,
     rejected_at         TEXT NOT NULL,
     first_check_id      INTEGER NOT NULL REFERENCES checks (id),
-    ended_check_id      INTEGER REFERENCES checks (id)
+    ended_check_id      INTEGER REFERENCES checks (id),
+    end_reason          TEXT CHECK (end_reason IN ('changed', 'expired', 'unrejected'))
 );
 -- A flight can have only one rejection in force at a time.
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_rejection
@@ -105,12 +109,18 @@ def open_database(path: Path | None = None) -> sqlite3.Connection:
     database.row_factory = sqlite3.Row
     database.execute("PRAGMA foreign_keys = ON")
     database.executescript(SCHEMA)
-    columns = {row["name"] for row in database.execute("PRAGMA table_info(checks)")}
-    if "handled" not in columns:  # a history saved before alerts existed
-        database.execute(
-            "ALTER TABLE checks ADD COLUMN handled INTEGER NOT NULL DEFAULT 1"
-        )
+    # Bring a history saved by an earlier version up to date.
+    _add_column(database, "checks", "handled", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(database, "rejected_fares", "end_reason", "TEXT")
     return database
+
+
+def _add_column(
+    database: sqlite3.Connection, table: str, column: str, definition: str
+) -> None:
+    columns = {row["name"] for row in database.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        database.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def save_check(
@@ -153,7 +163,7 @@ def save_check(
                 ],
             )
         if calendar is not None:
-            _end_outdated_rejections(database, check_id, calendar)
+            _end_old_rejections(database, check_id, checked_at, calendar)
     return check_id
 
 
@@ -162,6 +172,7 @@ def reject_fare(
     direction: str,
     day: date,
     booking_price_cents: int | None,
+    rejected_at: datetime,
 ) -> int:
     """Reject the latest saved calendar price for a flight, and return that price."""
     flight = (direction, day.isoformat())
@@ -180,7 +191,8 @@ def reject_fare(
     if price == booking_price_cents:
         raise RejectError("the booking price is the same as the calendar price")
 
-    # The price may have been wrong for several checks, so go back to the first.
+    # The price may have been wrong for several checks, so go back to the first one
+    # that an earlier, expired rejection doesn't already cover.
     first_check_id = database.execute(
         """
         SELECT MIN(fares.check_id)
@@ -193,21 +205,68 @@ def reject_fare(
                 AND direction = :direction AND flight_date = :day
                 AND price_cents IS NOT :price
           )
+          AND fares.check_id >= (
+              SELECT COALESCE(MAX(ended_check_id), 0) FROM rejected_fares
+              WHERE direction = :direction AND flight_date = :day
+                AND end_reason = 'expired'
+          )
         """,
         {"direction": direction, "day": day.isoformat(), "price": price},
     ).fetchone()[0]
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    saved_time = rejected_at.astimezone(timezone.utc).isoformat(timespec="seconds")
     try:
         with database:
             database.execute(
                 "INSERT INTO rejected_fares (direction, flight_date, price_cents,"
                 " booking_price_cents, rejected_at, first_check_id)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (*flight, price, booking_price_cents, now, first_check_id),
+                (*flight, price, booking_price_cents, saved_time, first_check_id),
             )
     except sqlite3.IntegrityError:
         raise RejectError("that price is already rejected") from None
     return price
+
+
+def unreject_fare(database: sqlite3.Connection, direction: str, day: date) -> int:
+    """Take back a rejection, as if it never happened. Returns the price."""
+    with database:
+        row = database.execute(
+            "UPDATE rejected_fares"
+            " SET ended_check_id = first_check_id, end_reason = 'unrejected'"
+            " WHERE direction = ? AND flight_date = ? AND ended_check_id IS NULL"
+            " RETURNING price_cents",
+            (direction, day.isoformat()),
+        ).fetchone()
+    if row is None:
+        raise RejectError(f"no {direction} price for {day} is rejected right now")
+    return row["price_cents"]
+
+
+def rejection_expires(rejection: sqlite3.Row) -> datetime:
+    return datetime.fromisoformat(rejection["rejected_at"]) + REJECTION_LASTS
+
+
+def rejections_to_recheck(
+    database: sqlite3.Connection, check_id: int
+) -> list[sqlite3.Row]:
+    """Expired rejections you haven't been told about yet.
+
+    They come up until a check that worked is handled, so a notification that
+    couldn't be shown is tried again.
+    """
+    return database.execute(
+        """
+        SELECT * FROM rejected_fares AS rejected
+        WHERE end_reason = 'expired' AND ended_check_id <= :check_id
+          AND NOT EXISTS (
+              SELECT 1 FROM checks
+              WHERE result = 'ok' AND handled = 1
+                AND id >= rejected.ended_check_id AND id < :check_id
+          )
+        ORDER BY flight_date, direction
+        """,
+        {"check_id": check_id},
+    ).fetchall()
 
 
 def open_rejections(database: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -237,17 +296,25 @@ def without_rejected(
     return FareCalendar(outbound, inbound)
 
 
-def _end_outdated_rejections(
-    database: sqlite3.Connection, check_id: int, calendar: FareCalendar
+def _end_old_rejections(
+    database: sqlite3.Connection,
+    check_id: int,
+    checked_at: datetime,
+    calendar: FareCalendar,
 ) -> None:
     for row in open_rejections(database):
         fares = calendar.outbound if row["direction"] == OUTBOUND else calendar.inbound
         fare = fares.get(date.fromisoformat(row["flight_date"]))
         if fare is None or fare.price_cents != row["price_cents"]:
-            database.execute(
-                "UPDATE rejected_fares SET ended_check_id = ? WHERE id = ?",
-                (check_id, row["id"]),
-            )
+            reason = "changed"
+        elif checked_at >= rejection_expires(row):
+            reason = "expired"
+        else:
+            continue
+        database.execute(
+            "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ? WHERE id = ?",
+            (check_id, reason, row["id"]),
+        )
 
 
 def mark_handled(

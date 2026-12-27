@@ -43,6 +43,10 @@ def find_alerts(
             for month, total in check.lows.items():
                 lows[month] = min(total, lows.get(month, total))
 
+    # A price whose rejection just ran out gets its own line. Keep it away from the
+    # lows, so it can't hide a real drop in the same check.
+    rechecks, trips = _recheck_alerts(database, config, check_id, calendar, trips)
+
     # Only the cheapest trip of all can be a new overall low.
     best = trips[0] if trips else None
     if best and not (lows and best.total_cents < min(lows.values())):
@@ -56,6 +60,7 @@ def find_alerts(
             prices.append((trip is not best, -drop, month, alert))
     alerts = [alert for *_, alert in sorted(prices, key=lambda item: item[:3])]
 
+    alerts += rechecks
     new_dates = _new_dates_alert(database, check_id, calendar, trips, lows, best)
     if new_dates:
         alerts.append(new_dates)
@@ -72,6 +77,58 @@ def find_failure_alert(
     checks = "check" if failures == 1 else f"{failures} checks"
     text = f"The last {checks} failed, so prices may be out of date"
     return [Alert("failures", text, f"Latest reason: {reason}")]
+
+
+def _recheck_alerts(
+    database: sqlite3.Connection,
+    config: Config,
+    check_id: int,
+    calendar: FareCalendar,
+    trips: list[Trip],
+) -> tuple[list[Alert], list[Trip]]:
+    """Alerts for expired rejections, and the trips that don't use those fares."""
+    alerts = []
+    for row in store.rejections_to_recheck(database, check_id):
+        is_outbound = row["direction"] == store.OUTBOUND
+        day = date.fromisoformat(row["flight_date"])
+        fare = (calendar.outbound if is_outbound else calendar.inbound).get(day)
+        if fare is None or fare.price_cents != row["price_cents"]:
+            continue  # it changed after all, so it's judged like any other price
+
+        text = (
+            f"Recheck {_day(day)} {row['direction']}: "
+            f"calendar still says {euros(fare.price_cents)}"
+        )
+        if row["booking_price_cents"] is not None:
+            text += f", booking page said {euros(row['booking_price_cents'])}"
+        detail = "It counts again from now on, unless you reject it again"
+
+        def uses_fare(trip: Trip) -> bool:
+            leg = trip.outbound if is_outbound else trip.inbound
+            return leg.flight_date == day
+
+        cheapest = next(filter(uses_fare, trips), None)
+        total = target = None
+        if cheapest:
+            total = cheapest.total_cents
+            dates = _date_range(
+                cheapest.outbound.flight_date, cheapest.inbound.flight_date
+            )
+            detail = f"Round trip {euros(total)} ({dates}). {detail}"
+            if config.target_cents is not None and total < config.target_cents:
+                target = config.target_cents
+        alerts.append(
+            Alert(
+                "price",
+                text,
+                detail,
+                month=cheapest.month if cheapest else None,
+                total_cents=total,
+                target_cents=target,
+            )
+        )
+        trips = [trip for trip in trips if not uses_fare(trip)]
+    return alerts, trips
 
 
 def _price_alert(

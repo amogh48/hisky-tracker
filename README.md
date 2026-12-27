@@ -61,8 +61,16 @@ If the booking page charges more than the calendar price, reject that price. Use
 .\.venv\Scripts\python.exe -m tracker reject out 2027-05-21 302.99
 ```
 
-It stops counting towards lows and alerts until the calendar shows something else
-for that flight. The saved history keeps the original price.
+It stops counting towards lows and alerts for 24 hours, or until the calendar shows
+something else for that flight. If the price is still there at the first check after
+24 hours, you get one alert to recheck it, and it counts again unless you reject it
+again. The saved history always keeps the original price.
+
+Rejected the wrong fare? Take it back:
+
+```powershell
+.\.venv\Scripts\python.exe -m tracker unreject out 2027-05-21
+```
 
 Run the tests:
 

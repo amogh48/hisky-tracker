@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,16 +34,23 @@ class RejectingPrices(unittest.TestCase):
         self.db = store.open_database(Path(":memory:"))
         self.addCleanup(self.db.close)
 
-    def check(self, fares, config=CONFIG):
-        check_id = store.save_check(self.db, config, NOW, fares)
+    def check(self, fares, config=CONFIG, hours=0, shown=True):
+        """Run a made-up check some hours after the others."""
+        when = NOW + timedelta(hours=hours)
+        check_id = store.save_check(self.db, config, when, fares)
         fares = store.without_rejected(fares, store.open_rejections(self.db))
         trips = find_trips(fares, config, NOW.date())
         alerts = find_alerts(self.db, config, check_id, fares, trips)
-        store.mark_handled(self.db, check_id, alerts)
+        if shown:
+            store.mark_handled(self.db, check_id, alerts)
         return [alert.text for alert in alerts]
 
-    def reject(self, booking_price=30300):
-        return store.reject_fare(self.db, store.OUTBOUND, MAY_5, booking_price)
+    def reject(self, booking_price=30300, hours=0):
+        when = NOW + timedelta(hours=hours)
+        return store.reject_fare(self.db, store.OUTBOUND, MAY_5, booking_price, when)
+
+    def month_low(self):
+        return store.month_lows(self.db, CONFIG, 99)[-1].lows["2027-05"]
 
     def saved_fares(self):
         return [tuple(row) for row in self.db.execute("SELECT * FROM fares")]
@@ -122,10 +129,134 @@ class RejectingPrices(unittest.TestCase):
             ["May €598.00 is below your target (May 7 → 12)"],
         )
 
+    def test_the_reported_case_546_98_rejected_then_a_real_580(self):
+        def fares(may_24, april=None):
+            out = {date(2027, 5, 21): 24699, date(2027, 5, 24): may_24}
+            back = {date(2027, 5, 26): 29999, date(2027, 5, 31): 29999}
+            if april:
+                out[date(2027, 4, 5)], back[date(2027, 4, 12)] = april
+            return FareCalendar(
+                {day: Fare(day, "13:50", cents) for day, cents in out.items()},
+                {day: Fare(day, "09:30", cents) for day, cents in back.items()},
+            )
+
+        for april, label in (
+            (None, "new overall low"),
+            ((31000, 31000), "new overall low"),  # April 620, dearer than 580
+            ((28500, 28500), "new low"),  # April 570, cheaper than 580
+        ):
+            for rejected in (True, False):
+                with self.subTest(april=april, rejected=rejected):
+                    self.setUp()
+                    self.check(fares(30299, april))
+                    if rejected:
+                        may_21 = date(2027, 5, 21)
+                        store.reject_fare(self.db, store.OUTBOUND, may_21, 30299, NOW)
+                    self.assertEqual(
+                        self.check(fares(28001, april)),
+                        [f"May {label} €580.00 (May 24 → 31), was €602.98"]
+                        if rejected
+                        else [],
+                    )
+
+    def test_after_24_hours_it_asks_once_for_a_recheck(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        self.assertEqual(self.check(may(24700), hours=23.9), [])
+        recheck = [
+            "Recheck May 5 JFK-OTP: calendar still says €247.00,"
+            " booking page said €303.00"
+        ]
+        # A notification that can't be shown is tried again.
+        self.assertEqual(self.check(may(24700), hours=24, shown=False), recheck)
+        self.assertEqual(self.check(may(24700), hours=25), recheck)
+        self.assertEqual(self.check(may(24700), hours=36), [])
+        self.assertEqual(self.month_low(), 54700)  # trusted again
+
+    def test_a_recheck_never_hides_a_real_drop_in_the_same_check(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        alerts = self.check(may(24700, other_outbound=28000), hours=30)
+        self.assertEqual(len(alerts), 2)
+        self.assertEqual(
+            alerts[0], "May new overall low €580.00 (May 7 → 12), was €603.00"
+        )
+        self.assertIn("Recheck", alerts[1])
+
+    def test_a_changed_price_is_not_rechecked(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        self.assertEqual(self.check(may(30300), hours=30), [])
+        # Expired and unshown, then corrected: nothing left to recheck.
+        self.check(may(24700), hours=31)
+        self.reject(hours=31)
+        self.check(may(24700), hours=60, shown=False)
+        self.assertEqual(self.check(may(30300), hours=61), [])
+
+    def test_failed_checks_do_not_use_up_the_recheck(self):
+        self.check(may(24700))
+        self.reject()
+        for hours in (25, 26):
+            when = NOW + timedelta(hours=hours)
+            failed = store.save_check(self.db, CONFIG, when, None, "offline")
+            store.mark_handled(self.db, failed, [])
+        self.assertEqual(len(self.check(may(24700), hours=27)), 1)
+
+    def test_rejecting_again_starts_another_24_hours(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        self.check(may(24700), hours=25)
+        self.reject(hours=26)
+        # The check that asked for the recheck no longer counts either.
+        self.assertEqual(
+            self.check(may(24700, other_outbound=28000), hours=30),
+            ["May new overall low €580.00 (May 7 → 12), was €603.00"],
+        )
+        self.assertEqual(len(self.check(may(24700), hours=49)), 0)
+        self.assertEqual(len(self.check(may(24700), hours=50)), 1)
+        rows = store.date_history(self.db, MAY_5, 99)
+        self.assertEqual(len(rows), 12)  # each check once per direction
+
+    def test_a_recheck_also_covers_the_target_price(self):
+        config = replace(CONFIG, target_cents=60000)
+        self.check(may(30300), config)
+        self.check(may(24700), config)
+        self.reject()
+        self.assertEqual(len(self.check(may(24700), config, hours=25)), 1)
+        self.assertEqual(self.check(may(24700), config, hours=26), [])
+
+    def test_unreject_makes_the_price_count_as_before(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        self.assertEqual(self.month_low(), 70000)
+        price = store.unreject_fare(self.db, store.OUTBOUND, MAY_5)
+        self.assertEqual((price, self.month_low()), (24700, 54700))
+        self.assertEqual(self.check(may(24700), hours=30), [])
+        with self.assertRaisesRegex(store.RejectError, "rejected right now"):
+            store.unreject_fare(self.db, store.OUTBOUND, MAY_5)
+        self.reject()  # it can still be rejected later
+        self.assertEqual(self.month_low(), 70000)
+
+    def test_a_rejection_saved_by_the_previous_version_still_works(self):
+        self.check(may(24700))
+        self.reject()
+        self.db.execute("CREATE TABLE old AS SELECT * FROM rejected_fares")
+        self.db.executescript(
+            "ALTER TABLE old DROP COLUMN end_reason; DROP TABLE rejected_fares;"
+            "ALTER TABLE old RENAME TO rejected_fares;"
+        )
+        store._add_column(self.db, "rejected_fares", "end_reason", "TEXT")
+        self.assertEqual(len(self.check(may(24700), hours=25)), 1)
+
     def test_mistakes_reject_nothing(self):
         def assert_refused(message, day=MAY_5, booking_price=30300):
             with self.assertRaisesRegex(store.RejectError, message):
-                store.reject_fare(self.db, store.OUTBOUND, day, booking_price)
+                store.reject_fare(self.db, store.OUTBOUND, day, booking_price, NOW)
 
         assert_refused("no saved")
         self.check(may(24700))
@@ -137,7 +268,7 @@ class RejectingPrices(unittest.TestCase):
 
     def test_other_flights_are_not_affected(self):
         self.check(calendar(apr=600))
-        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None)
+        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, NOW)
         self.check(calendar(apr=600, jul=800))
         lows = store.month_lows(self.db, CONFIG, 99)[-1].lows
         self.assertEqual(lows, {"2027-07": 80000})
@@ -171,6 +302,10 @@ class RejectCommand(unittest.TestCase):
             self.assertIn("EUR 247.00 (booking page: EUR 302.99)", text)
             text = run("history", "2027-05-05")[1]
             self.assertEqual(text.count("rejected (booking page: EUR 302.99)"), 2)
+            self.assertIn("rejected until", run("check", fares=may(24700))[1])
+            self.assertIn("counts again", run("unreject", "out", "2027-05-05")[1])
+            self.assertEqual(run("unreject", "out", "2027-05-05")[0], 1)
+            self.assertIn("2 trips fit", run("check", fares=may(24700))[1])
             with self.assertRaises(SystemExit):
                 run("reject", "out", "2027-05-05", "302,99")
 

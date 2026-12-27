@@ -5,6 +5,7 @@
     history 2027-07-21     show the saved prices for one flight date
     pair OUT BACK          price one trip, for example 2027-03-29 2027-04-05
     reject out DATE PRICE  ignore a calendar price that the booking page doesn't honor
+    unreject out DATE      take a rejection back
     test-notify            show a notification using made-up data
 """
 
@@ -60,12 +61,14 @@ def main() -> int:
     )
     reject = commands.add_parser(
         "reject",
-        help="ignore a flight's latest calendar price until the calendar changes it",
+        help="ignore a flight's calendar price for a day, or until it changes",
     )
-    reject.add_argument(
-        "leg", choices=LEGS, help="out is JFK to OTP, back is OTP to JFK"
-    )
-    reject.add_argument("date", type=_date_argument, metavar="DATE")
+    unreject = commands.add_parser("unreject", help="take a rejection back")
+    for command in (reject, unreject):
+        command.add_argument(
+            "leg", choices=LEGS, help="out is JFK to OTP, back is OTP to JFK"
+        )
+        command.add_argument("date", type=_date_argument, metavar="DATE")
     reject.add_argument(
         "booking_price",
         nargs="?",
@@ -95,6 +98,8 @@ def main() -> int:
             return run_history(args.date)
         if args.command == "reject":
             return run_reject(LEGS[args.leg], args.date, args.booking_price)
+        if args.command == "unreject":
+            return run_unreject(LEGS[args.leg], args.date)
         if args.command == "test-notify":
             return run_test_notification(args.kind)
         config = load_config()
@@ -107,7 +112,7 @@ def main() -> int:
         print(f"CHECK FAILED: {error}", file=sys.stderr)
         print("This does not mean there are no flights.", file=sys.stderr)
     except store.RejectError as error:
-        print(f"Nothing rejected: {error}", file=sys.stderr)
+        print(f"Nothing changed: {error}", file=sys.stderr)
     except sqlite3.Error as error:
         print(f"Problem with the saved history: {error}", file=sys.stderr)
     return 1
@@ -176,9 +181,18 @@ def send_alerts(
 
 def run_reject(direction: str, day: date, booking_price_cents: int | None) -> int:
     with closing(open_database()) as database:
-        price = store.reject_fare(database, direction, day, booking_price_cents)
+        now = datetime.now(timezone.utc)
+        price = store.reject_fare(database, direction, day, booking_price_cents, now)
     print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
-    print("It won't count until the calendar shows something else for that flight.")
+    print("It won't count for 24 hours, or until the calendar shows something else.")
+    print("If it's still there after that, you'll get one alert to recheck it.")
+    return 0
+
+
+def run_unreject(direction: str, day: date) -> int:
+    with closing(open_database()) as database:
+        price = store.unreject_fare(database, direction, day)
+    print(f"{direction} on {_day(day)} at {_money(price)} counts again.")
     return 0
 
 
@@ -188,6 +202,7 @@ def print_rejections(rejections: list[sqlite3.Row]) -> None:
         print(
             f"Left out: {row['direction']} on {_day(day)}, calendar price "
             f"{_money(row['price_cents'])}{_booking_note(row['booking_price_cents'])}"
+            f", rejected until {store.rejection_expires(row).astimezone():%b %d, %H:%M}"
         )
 
 
