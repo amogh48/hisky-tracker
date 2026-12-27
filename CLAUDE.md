@@ -59,6 +59,10 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 ### Alerts
 
 - Each departure month has its own low, so a cheap April can't hide a drop in July.
+- A price alert names the flight that dropped, so the user knows what to check, and says
+  "Only" when no other flight in the calendar dropped. The first two false prices were
+  lone drops of about 20% before tax. That's a hint, not proof, so never hold back an
+  alert because of it.
 - Send at most one notification per check.
 - A scheduled check that can't run must notify the user every time. A site that can't be
   reached is different: it is saved as `check_failed` and alerts once after 3 in a row.

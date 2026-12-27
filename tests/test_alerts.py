@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from tracker import __main__ as commands
 from tracker import store
-from tracker.alerts import find_alerts, find_failure_alert
+from tracker.alerts import Alert, find_alerts, find_failure_alert
 from tracker.config import Config
 from tracker.demo import SCENARIOS, run_scenario
 from tracker.notify import NotificationError, build_message
@@ -209,6 +209,110 @@ class AlertRules(unittest.TestCase):
                 store.month_lows(self.db, config, check_id + 1)[-1].lows,
                 {m: t.total_cents for m, t in cheapest_by_month(trips).items()},
             )
+
+
+class WhichFlightDropped(unittest.TestCase):
+    """The details of a price alert. Days are in April, prices in euros."""
+
+    def setUp(self):
+        self.db = store.open_database(Path(":memory:"))
+        self.addCleanup(self.db.close)
+
+    def check(self, out, back, config=CONFIG, handled=True):
+        """Run a check and return its alerts."""
+        legs = [
+            {
+                date(2027, 4, day): Fare(date(2027, 4, day), "13:50", price * 100)
+                for day, price in leg.items()
+            }
+            for leg in (out, back)
+        ]
+        check_id = store.save_check(self.db, config, NOW, FareCalendar(*legs))
+        fares = store.without_rejected(
+            FareCalendar(*legs), store.open_rejections(self.db)
+        )
+        trips = find_trips(fares, config, NOW.date())
+        alerts = find_alerts(self.db, config, check_id, fares, trips)
+        if handled:
+            store.mark_handled(self.db, check_id, alerts)
+        return alerts
+
+    def test_a_lone_drop_and_the_other_dates_it_affects(self):
+        # The false alert of December 27: only the shared return flight dropped.
+        self.check({5: 303, 7: 303, 19: 303}, {12: 300, 26: 300})
+        (alert,) = self.check({5: 303, 7: 303, 19: 303}, {12: 252, 26: 300})
+        self.assertEqual(
+            alert.detail,
+            "Only the Apr 12 return dropped: €252.00, was €300.00. Also Apr 7 → 12",
+        )
+        title, text, small_print = build_message([alert])
+        self.assertEqual(text, f"{alert.text}\n{alert.detail}")
+
+    def test_only_is_about_the_whole_calendar(self):
+        self.check({5: 303, 19: 303}, {12: 300, 26: 300})
+        (alert,) = self.check({5: 303, 19: 303}, {12: 252, 26: 299})
+        self.assertEqual(
+            alert.detail,
+            "Apr 12 return dropped: €252.00, was €300.00. 1 other flight dropped too",
+        )
+
+    def test_both_flights_dropped_while_another_got_dearer(self):
+        self.check({5: 303, 19: 303}, {12: 300, 26: 300})
+        (alert,) = self.check({5: 280, 19: 350}, {12: 252, 26: 300})
+        self.assertEqual(
+            alert.detail,
+            "Apr 5 outbound dropped: €280.00, was €303.00."
+            " Apr 12 return dropped: €252.00, was €300.00",
+        )
+
+    def test_a_drop_in_a_check_whose_notification_failed_is_still_named(self):
+        self.check({5: 303}, {12: 300})
+        self.check({5: 303}, {12: 252}, handled=False)
+        (alert,) = self.check({5: 303}, {12: 252})
+        self.assertIn("Only the Apr 12 return dropped: €252.00, was €300.00", alert.detail)
+
+    def test_it_compares_with_the_last_price_that_was_not_rejected(self):
+        self.check({5: 303}, {12: 300})
+        self.check({5: 303}, {12: 252})
+        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, NOW)
+        (alert,) = self.check({5: 303}, {12: 260})
+        self.assertIn("Only the Apr 12 return dropped: €260.00, was €300.00", alert.detail)
+
+    def test_an_expired_rejection_is_not_counted_as_another_drop(self):
+        self.check({5: 303, 19: 303}, {12: 300, 26: 300})
+        self.check({5: 303, 19: 303}, {12: 252, 26: 300})
+        early = NOW - timedelta(hours=25)
+        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, early)
+        drop, recheck = self.check({5: 303, 19: 303}, {12: 252, 26: 290})
+        self.assertIn("Only the Apr 26 return dropped", drop.detail)
+        self.assertIn("Recheck", recheck.text)
+
+    def test_a_flight_that_was_off_sale_is_compared_with_its_last_price(self):
+        self.check({5: 303}, {12: 300})
+        self.check({5: 303}, {})
+        (alert,) = self.check({5: 303}, {12: 252})
+        self.assertIn("€252.00, was €300.00", alert.detail)
+
+    def test_a_target_alert_without_a_drop_only_lists_other_dates(self):
+        self.check({5: 303, 7: 303}, {12: 300})
+        config = replace(CONFIG, target_cents=65000)
+        (alert,) = self.check({5: 303, 7: 303}, {12: 300}, config)
+        self.assertEqual(alert.detail, "Also Apr 7 → 12")
+
+    def test_many_other_dates_are_counted(self):
+        out = dict.fromkeys(range(1, 30, 7), 303)
+        back = dict.fromkeys(range(8, 31, 7), 300)
+        self.check(out, back)
+        (alert,) = self.check(dict.fromkeys(out, 290), back)
+        self.assertIn("4 other flights dropped too", alert.detail)
+        self.assertNotIn("→", alert.detail.split("Also")[0])
+
+    def test_a_second_month_leaves_room_for_the_first_explanation_only(self):
+        first, second = Alert("price", "a", "why a"), Alert("price", "b", "why b")
+        self.assertEqual(build_message([first, second])[1], "a\nwhy a\nb")
+        self.assertEqual(build_message([first, second, second])[1], "a\nb\nb")
+        dates = Alert("new_dates", "n", "a long list")
+        self.assertEqual(build_message([dates])[1], "n")
 
 
 class SendingNotifications(unittest.TestCase):
