@@ -106,12 +106,16 @@ def open_database(path: Path | None = None) -> sqlite3.Connection:
     path = path or DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     database = sqlite3.connect(path)
-    database.row_factory = sqlite3.Row
-    database.execute("PRAGMA foreign_keys = ON")
-    database.executescript(SCHEMA)
-    # Bring a history saved by an earlier version up to date.
-    _add_column(database, "checks", "handled", "INTEGER NOT NULL DEFAULT 1")
-    _add_column(database, "rejected_fares", "end_reason", "TEXT")
+    try:
+        database.row_factory = sqlite3.Row
+        database.execute("PRAGMA foreign_keys = ON")
+        database.executescript(SCHEMA)
+        # Bring a history saved by an earlier version up to date.
+        _add_column(database, "checks", "handled", "INTEGER NOT NULL DEFAULT 1")
+        _add_column(database, "rejected_fares", "end_reason", "TEXT")
+    except BaseException:
+        database.close()  # or a damaged file stays locked
+        raise
     return database
 
 
@@ -324,6 +328,17 @@ def with_booking_prices(
     return listed
 
 
+def why_rejection_ends(
+    rejection: sqlite3.Row, price_cents: int | None, checked_at: datetime
+) -> str | None:
+    """Whether a check that found this price ends a rejection, and why."""
+    if price_cents != rejection["price_cents"]:
+        return "changed"
+    if checked_at >= rejection_expires(rejection):
+        return "expired"
+    return None
+
+
 def _end_old_rejections(
     database: sqlite3.Connection,
     check_id: int,
@@ -333,16 +348,13 @@ def _end_old_rejections(
     for row in open_rejections(database):
         fares = calendar.outbound if row["direction"] == OUTBOUND else calendar.inbound
         fare = fares.get(date.fromisoformat(row["flight_date"]))
-        if fare is None or fare.price_cents != row["price_cents"]:
-            reason = "changed"
-        elif checked_at >= rejection_expires(row):
-            reason = "expired"
-        else:
-            continue
-        database.execute(
-            "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ? WHERE id = ?",
-            (check_id, reason, row["id"]),
-        )
+        reason = why_rejection_ends(row, fare and fare.price_cents, checked_at)
+        if reason:
+            database.execute(
+                "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ?"
+                " WHERE id = ?",
+                (check_id, reason, row["id"]),
+            )
 
 
 def mark_handled(
