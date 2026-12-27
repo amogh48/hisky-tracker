@@ -6,6 +6,8 @@
     pair OUT BACK          price one trip, for example 2027-03-29 2027-04-05
     reject out DATE PRICE  ignore a calendar price that the booking page doesn't honor
     unreject out DATE      take a rejection back
+    report                 rebuild report.html from the saved checks and open it
+    rebuild                make a new fares.db from the CSV files in history
     test-notify            show a notification using made-up data
 """
 
@@ -13,17 +15,19 @@ import argparse
 import re
 import sqlite3
 import sys
+import webbrowser
 from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from . import store
+from . import csv_history, store
 from .alerts import Alert, find_alerts, find_failure_alert
 from .config import Config, ConfigError, load_config
 from .demo import SCENARIOS, run_scenario
 from .notify import NotificationError, build_message, show, write_log
 from .pairs import Trip, cheapest_by_month, count_nights, find_trips
+from .report import write_report
 from .source import CURRENCY, CheckFailed, Fare, FareCalendar, get_calendar
 from .store import (
     date_history,
@@ -76,6 +80,10 @@ def main() -> int:
         metavar="PRICE",
         help="what the booking page charges for this flight, like 302.99",
     )
+    commands.add_parser("report", help="rebuild report.html and open it")
+    commands.add_parser(
+        "rebuild", help="make a new fares.db from the CSV files in history"
+    )
     test = commands.add_parser(
         "test-notify", help="show a notification using made-up data"
     )
@@ -100,11 +108,15 @@ def main() -> int:
             return run_reject(LEGS[args.leg], args.date, args.booking_price)
         if args.command == "unreject":
             return run_unreject(LEGS[args.leg], args.date)
+        if args.command == "rebuild":
+            return run_rebuild()
         if args.command == "test-notify":
             return run_test_notification(args.kind)
         config = load_config()
         if args.command == "check":
             return run_check(config)
+        if args.command == "report":
+            return run_report(config)
         return run_pairs(config, date_pairs)
     except ConfigError as error:
         print(f"Problem in config.toml: {error}", file=sys.stderr)
@@ -113,6 +125,8 @@ def main() -> int:
         print("This does not mean there are no flights.", file=sys.stderr)
     except store.RejectError as error:
         print(f"Nothing changed: {error}", file=sys.stderr)
+    except csv_history.HistoryError as error:
+        print(f"Nothing rebuilt: {error}", file=sys.stderr)
     except sqlite3.Error as error:
         print(f"Problem with the saved history: {error}", file=sys.stderr)
     return 1
@@ -128,22 +142,63 @@ def run_check(config: Config) -> int:
             print(f"Saved as check {check_id}, marked check_failed.")
             alerts = find_failure_alert(database, config, str(error))
             send_alerts(database, check_id, checked_at, alerts)
+            update_report(database, config)
             raise
         check_id = save_check(database, config, checked_at, calendar)
 
-        # The rows above keep what the calendar said. From here on, rejected
-        # prices don't count.
+        # The rows above keep what the calendar said. The list shows rejected flights
+        # at the price you entered, but alerts only ever see calendar prices.
         rejections = store.open_rejections(database)
+        listed = store.with_booking_prices(calendar, rejections)
         calendar = store.without_rejected(calendar, rejections)
         trips = find_trips(calendar, config, date.today())
         print_heading()
-        print_trips(trips, config)
+        print_trips(find_trips(listed, config, date.today()), trips, config)
         print_rejections(rejections)
         print(f"Saved as check {check_id}.")
+        # Export first, so that a problem can go in this check's one notification.
+        warnings = export_history(database)
         alerts = find_alerts(database, config, check_id, calendar, trips)
-        send_alerts(database, check_id, checked_at, alerts)
+        send_alerts(database, check_id, checked_at, alerts, warnings)
         if not alerts:
             print("Nothing new to tell you about.")
+        update_report(database, config)
+    return 0
+
+
+def export_history(database: sqlite3.Connection) -> list[Alert]:
+    """Add the check to the CSV files. A problem here becomes a warning."""
+    try:
+        csv_history.export_checks(database)
+    except Exception as error:
+        print(f"Couldn't update the CSV history: {error}", file=sys.stderr)
+        text = "Couldn't add this check to the CSV history"
+        detail = f"The next check will try again. Reason: {error}"
+        return [Alert("warning", text, detail)]
+    return []
+
+
+def update_report(database: sqlite3.Connection, config: Config) -> None:
+    """Rebuild the page. A problem here never spoils a check that is already saved."""
+    path = store.DB_PATH.with_name("report.html")
+    try:
+        write_report(database, config, path, datetime.now(timezone.utc))
+    except Exception as error:
+        print(f"Couldn't update report.html: {error!r}", file=sys.stderr)
+    else:
+        print(f"Updated {path}")
+
+
+def run_report(config: Config) -> int:
+    path = store.DB_PATH.with_name("report.html")
+    with closing(open_database()) as database:
+        try:
+            write_report(database, config, path, datetime.now(timezone.utc))
+        except OSError as error:
+            print(f"Couldn't write report.html: {error}", file=sys.stderr)
+            return 1
+    print(f"Opening {path}")
+    webbrowser.open(path.as_uri())
     return 0
 
 
@@ -152,23 +207,26 @@ def send_alerts(
     check_id: int,
     checked_at: datetime,
     alerts: list[Alert],
+    warnings: list[Alert] | None = None,
 ) -> None:
     """Show a check's alerts as one notification, and log the full list.
 
     The check is already saved, but only marked as handled at the very end. If the
     process dies in between, the next check compares prices as if this one never
     happened. That can repeat an alert, but doesn't skip news that is still true.
+    Warnings about the tracker itself are shown too, but aren't part of the history.
     """
-    if alerts:
-        print_alerts(alerts)
+    messages = [*alerts, *(warnings or [])]
+    if messages:
+        print_alerts(messages)
         problem = None
         try:
-            show(*build_message(alerts))
+            show(*build_message(messages))
         except NotificationError as error:
             problem = str(error)
         try:
             log_path = store.DB_PATH.with_name("alerts.log")
-            write_log(log_path, checked_at, alerts, problem)
+            write_log(log_path, checked_at, messages, problem)
         except OSError as error:
             print(f"Couldn't write alerts.log: {error}", file=sys.stderr)
         if problem:
@@ -183,16 +241,34 @@ def run_reject(direction: str, day: date, booking_price_cents: int | None) -> in
     with closing(open_database()) as database:
         now = datetime.now(timezone.utc)
         price = store.reject_fare(database, direction, day, booking_price_cents, now)
-    print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
-    print("It won't count for 24 hours, or until the calendar shows something else.")
-    print("If it's still there after that, you'll get one alert to recheck it.")
+        print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
+        print("It won't count for 24 hours, or until the calendar shows something else.")
+        print("If it's still there after that, you'll get one alert to recheck it.")
+        update_report(database, load_config())
     return 0
 
 
 def run_unreject(direction: str, day: date) -> int:
     with closing(open_database()) as database:
         price = store.unreject_fare(database, direction, day)
-    print(f"{direction} on {_day(day)} at {_money(price)} counts again.")
+        print(f"{direction} on {_day(day)} at {_money(price)} counts again.")
+        update_report(database, load_config())
+    return 0
+
+
+def run_rebuild() -> int:
+    try:
+        count, old = csv_history.rebuild_database(datetime.now(timezone.utc))
+    except OSError as error:
+        print(f"Nothing rebuilt: {error}", file=sys.stderr)
+        return 1
+    print(f"Rebuilt {store.DB_PATH} with {count} checks.")
+    if old:
+        print(f"The old database is now {old}")
+    print("The CSV files don't have failed checks, sent alerts or rejected prices.")
+    print("If a wrong price is back, reject it again.")
+    with closing(open_database()) as database:
+        update_report(database, load_config())
     return 0
 
 
@@ -200,9 +276,9 @@ def print_rejections(rejections: list[sqlite3.Row]) -> None:
     for row in rejections:
         day = date.fromisoformat(row["flight_date"])
         print(
-            f"Left out: {row['direction']} on {_day(day)}, calendar price "
+            f"Rejected: {row['direction']} on {_day(day)}, calendar price "
             f"{_money(row['price_cents'])}{_booking_note(row['booking_price_cents'])}"
-            f", rejected until {store.rejection_expires(row).astimezone():%b %d, %H:%M}"
+            f", until {store.rejection_expires(row).astimezone():%b %d, %H:%M}"
         )
 
 
@@ -284,26 +360,33 @@ def print_date_history(day: date, rows: list[sqlite3.Row]) -> None:
         )
 
 
-def print_trips(trips: list[Trip], config: Config) -> None:
+def print_trips(listed: list[Trip], trips: list[Trip], config: Config) -> None:
+    """Print every trip, then the cheapest ones by calendar price."""
     print(
         f"\nLeaving from {config.earliest_departure}, back by {config.latest_return}, "
         f"{config.min_nights} to {config.max_nights} nights {_place(config)}"
     )
-    if not trips:
+    if not listed:
         print("No trips on sale fit these settings.")
         return
 
+    heading = (
+        "  Leave JFK         Leave Bucharest   Nights"
+        "         Out        Back          Total"
+    )
     print("\nEvery trip, cheapest first")
-    print("  Leave JFK         Leave Bucharest   Nights         Out        Back       Total")
-    for trip in trips:
+    print(heading)
+    for trip in listed:
         print(f"  {_trip_row(trip)}")
 
-    print("\nCheapest for each departure month")
-    print("  Leave JFK         Leave Bucharest   Nights         Out        Back       Total")
-    for trip in cheapest_by_month(trips).values():
-        print(f"  {_trip_row(trip)}")
+    if trips:
+        print("\nCheapest calendar price for each departure month")
+        print(heading)
+        for trip in cheapest_by_month(trips).values():
+            print(f"  {_trip_row(trip)}")
 
-    print(f"\n{len(trips)} trips fit. Cheapest: {_money(trips[0].total_cents)}")
+    cheapest = _money(trips[0].total_cents) if trips else "none"
+    print(f"\n{len(listed)} trips fit. Cheapest calendar price: {cheapest}")
 
 
 def print_pair(
@@ -363,10 +446,17 @@ def _place(config: Config) -> str:
 
 def _trip_row(trip: Trip) -> str:
     out, back = trip.outbound, trip.inbound
+    out_price, back_price = (
+        "unknown" if fare.price_cents is None else _money(fare.price_cents)
+        for fare in (out, back)
+    )
+    total = trip.total_cents
+    source = trip.price_source
     return (
         f"{_day(out.flight_date)}  {_day(back.flight_date)}  {trip.nights:>6}  "
-        f"{_money(out.price_cents):>10}  {_money(back.price_cents):>10}  "
-        f"{_money(trip.total_cents):>10}"
+        f"{out_price:>10}  {back_price:>10}  "
+        f"{'price unknown' if total is None else _money(total):>13}"
+        f"{'' if source == 'calendar' else f'  {source}'}"
     )
 
 
@@ -374,7 +464,10 @@ def _price_argument(text: str) -> int:
     """A price in euros, as cents."""
     if not re.fullmatch(r"\d{1,5}(\.\d{1,2})?", text):
         raise argparse.ArgumentTypeError(f"{text!r} isn't a price like 302.99")
-    return int(Decimal(text) * 100)
+    cents = int(Decimal(text) * 100)
+    if cents == 0:
+        raise argparse.ArgumentTypeError("the price must be more than 0")
+    return cents
 
 
 def _booking_note(cents: int | None) -> str:

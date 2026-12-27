@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ from tracker import __main__ as commands
 from tracker import store
 from tracker.alerts import find_alerts
 from tracker.pairs import find_trips
+from tracker.report import build_report
 from tracker.source import Fare, FareCalendar
 
 MAY_5 = date(2027, 5, 5)
@@ -221,6 +223,61 @@ class RejectingPrices(unittest.TestCase):
         rows = store.date_history(self.db, MAY_5, 99)
         self.assertEqual(len(rows), 12)  # each check once per direction
 
+    def assert_one_history_row_per_check_and_direction(self):
+        rows = store.date_history(self.db, MAY_5, 99)
+        found = sorted((row["id"], row["direction"]) for row in rows)
+        checks = [check["id"] for check in store.all_checks(self.db)]
+        self.assertEqual(
+            found, [(n, leg) for n in checks for leg in (store.OUTBOUND, store.INBOUND)]
+        )
+
+    def test_reject_expire_and_reject_again_gives_one_history_row_each(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        for day in range(3):
+            self.reject(hours=25 * day)
+            self.check(may(24700), hours=25 * day + 12)
+            self.check(may(24700), hours=25 * day + 24.5)  # expires here
+            self.assertEqual(store.open_rejections(self.db), [])
+            self.assert_one_history_row_per_check_and_direction()
+        spans = self.db.execute(
+            "SELECT first_check_id, ended_check_id FROM rejected_fares ORDER BY id"
+        ).fetchall()
+        for earlier, later in zip(spans, spans[1:]):
+            self.assertEqual(later["first_check_id"], earlier["ended_check_id"])
+
+    def test_no_way_of_ending_a_rejection_causes_an_overlap(self):
+        self.check(may(24700))
+        self.reject()
+        self.check(may(30300), hours=1)  # changed
+        self.check(may(24700), hours=2)
+        self.reject(hours=2)
+        store.unreject_fare(self.db, store.OUTBOUND, MAY_5)  # taken back
+        self.reject(hours=3)
+        self.check(may(24700), hours=28)  # expired
+        self.reject(hours=28)
+        store.unreject_fare(self.db, store.OUTBOUND, MAY_5)
+        self.reject(hours=29)
+        self.assert_one_history_row_per_check_and_direction()
+
+    def test_the_report_cannot_double_count_even_if_rejections_overlap(self):
+        self.check(may(30300))
+        self.check(may(24700))
+        self.reject()
+        self.check(may(24700), hours=25)
+        self.reject(hours=26)
+        when = NOW + timedelta(hours=27)
+        before = build_report(self.db, CONFIG, when)
+        self.db.execute(  # damage it on purpose
+            "INSERT INTO rejected_fares (direction, flight_date, price_cents,"
+            " rejected_at, first_check_id, ended_check_id, end_reason)"
+            " SELECT direction, flight_date, price_cents, rejected_at, 1, 3, 'expired'"
+            " FROM rejected_fares WHERE ended_check_id IS NULL"
+        )
+        self.db.execute("UPDATE rejected_fares SET first_check_id = 2")
+        self.assertEqual(len(store.date_history(self.db, MAY_5, 99)), 8)  # 6 is right
+        self.assertEqual(build_report(self.db, CONFIG, when), before)
+
     def test_a_recheck_also_covers_the_target_price(self):
         config = replace(CONFIG, target_cents=60000)
         self.check(may(30300), config)
@@ -274,6 +331,146 @@ class RejectingPrices(unittest.TestCase):
         self.assertEqual(lows, {"2027-07": 80000})
 
 
+MAY_21, MAY_26, MAY_28 = (date(2027, 5, day) for day in (21, 26, 28))
+
+
+def real_schedule(may_21=24699):
+    """The flights HiSky had on sale on December 26, 2026, with prices like May's."""
+    no_flight = {date(2027, 4, day) for day in (7, 14, 21, 28)} | {date(2027, 5, 5)}
+    days = [date(2027, 3, 29) + timedelta(days=n) for n in range(215)]
+    days = [day for day in days if day.weekday() in (0, 2, 4) and day not in no_flight]
+    out = {day: Fare(day, "13:50", 30299) for day in days}
+    out[MAY_21] = Fare(MAY_21, "13:50", may_21)
+    return FareCalendar(out, {day: Fare(day, "09:30", 29999) for day in days})
+
+
+class RejectedTripsStayListed(unittest.TestCase):
+    def setUp(self):
+        self.db = store.open_database(Path(":memory:"))
+        self.addCleanup(self.db.close)
+        self.save(real_schedule())
+
+    def save(self, fares, hours=0):
+        when = NOW + timedelta(hours=hours)
+        return store.save_check(self.db, CONFIG, when, fares)
+
+    def reject(self, price, direction=store.OUTBOUND, day=MAY_21, hours=0):
+        when = NOW + timedelta(hours=hours)
+        store.reject_fare(self.db, direction, day, price, when)
+
+    def listed(self):
+        fares = store.with_booking_prices(
+            real_schedule(), store.open_rejections(self.db)
+        )
+        return find_trips(fares, CONFIG, NOW.date())
+
+    def test_may_21_at_302_99_still_lists_all_134_trips(self):
+        self.assertEqual(len(self.listed()), 134)
+        self.reject(30299)
+        trips = self.listed()
+        self.assertEqual(len(trips), 134)
+        by_hand = {
+            trip.inbound.flight_date: (trip.total_cents, trip.price_source)
+            for trip in trips
+            if trip.outbound.flight_date == MAY_21
+        }
+        expected = (60298, "checked by hand Dec 27, 2026 (out)")
+        self.assertEqual(by_hand, {MAY_26: expected, MAY_28: expected})
+        others = {trip.price_source for trip in trips} - {expected[1]}
+        self.assertEqual(others, {"calendar"})
+
+        page = build_report(self.db, CONFIG, NOW)
+        rows = re.findall(r'<tr data-month.*?</tr>', page)
+        self.assertEqual(len(rows), 134)
+        by_hand = [row for row in rows if "checked by hand Dec 27, 2026 (out)" in row]
+        self.assertEqual(len(by_hand), 2)
+        for row, back in zip(by_hand, ("May 26", "May 28")):
+            self.assertIn("May 21", row)
+            self.assertIn(back, row)
+            self.assertIn("€302.99", row)
+            self.assertIn("€602.98", row)
+
+    def test_without_a_price_they_come_last_as_unknown(self):
+        self.reject(None)
+        trips = self.listed()
+        self.assertEqual(len(trips), 134)
+        for trip in trips[-2:]:
+            self.assertEqual(trip.outbound.flight_date, MAY_21)
+            self.assertIsNone(trip.total_cents)
+        self.assertNotIn(None, [trip.total_cents for trip in trips[:-2]])
+        rows = re.findall(r'<tr data-month.*?</tr>', build_report(self.db, CONFIG, NOW))
+        self.assertEqual(["price unknown" in row for row in rows], [False] * 132 + [True] * 2)
+
+    def test_a_hand_entered_price_never_reaches_lows_targets_or_charts(self):
+        # Far cheaper than anything on the calendar, so any leak would show.
+        self.reject(10000)
+        self.assertEqual(self.listed()[0].total_cents, 39999)
+        config = replace(CONFIG, target_cents=50000)
+        check_id = self.save(real_schedule(), hours=12)
+        counted = store.without_rejected(
+            real_schedule(), store.open_rejections(self.db)
+        )
+        trips = find_trips(counted, config, NOW.date())
+        self.assertEqual(
+            find_alerts(self.db, config, check_id, counted, trips), []
+        )
+        for check in store.month_lows(self.db, config, 99):
+            self.assertEqual(set(check.lows.values()), {60298})
+        page = build_report(self.db, config, NOW)
+        data = re.search(r'id="data">(.*?)</script>', page, re.S)[1]
+        self.assertNotIn("39999", data)
+        self.assertEqual(page.count("€399.99"), 2)  # only the two listed trips
+
+    def test_the_check_command_sends_no_alert_for_a_hand_entered_price(self):
+        self.reject(10000)
+        config = replace(CONFIG, target_cents=50000)
+        output = io.StringIO()
+        with (
+            patch.object(commands, "open_database", return_value=self.db),
+            patch.object(commands, "closing", contextlib.nullcontext),
+            patch.object(commands, "get_calendar", return_value=real_schedule()),
+            patch.object(commands, "update_report"),
+            patch.object(commands, "datetime") as clock,
+            patch.object(commands, "show") as show,
+            contextlib.redirect_stdout(output),
+        ):
+            clock.now.return_value = NOW + timedelta(hours=12)
+            commands.run_check(config)
+        show.assert_not_called()
+        self.assertIn("134 trips fit. Cheapest calendar price: EUR 602.98", output.getvalue())
+        self.assertIn("EUR 399.99  checked by hand", output.getvalue())
+
+    def test_your_price_is_dropped_when_the_rejection_ends(self):
+        self.reject(30299)
+        self.save(real_schedule(), hours=24)  # expired: the calendar counts again
+        self.assertEqual(self.listed()[0].total_cents, 54698)
+        self.assertEqual({trip.price_source for trip in self.listed()}, {"calendar"})
+
+    def test_both_flights_checked_by_hand(self):
+        self.reject(31000, hours=0)
+        self.reject(32000, store.INBOUND, MAY_26, hours=20)
+        trip = next(
+            trip
+            for trip in self.listed()
+            if (trip.outbound.flight_date, trip.inbound.flight_date) == (MAY_21, MAY_26)
+        )
+        self.assertEqual(trip.total_cents, 63000)
+        # The older date, because the total is only as fresh as that.
+        self.assertEqual(
+            trip.price_source, "checked by hand Dec 27, 2026 (out and back)"
+        )
+
+    def test_a_page_where_every_price_was_rejected(self):
+        self.db.execute("DELETE FROM fares")
+        self.db.execute("DELETE FROM checks")
+        self.save(may(24700, other_outbound=None))
+        self.reject(30300, day=MAY_5)
+        page = build_report(self.db, CONFIG, NOW)
+        self.assertIn("Every trip on sale uses a calendar price you rejected", page)
+        self.assertIn("price rejected", page)
+        self.assertIn("€603.00", page)
+
+
 class RejectCommand(unittest.TestCase):
     def test_reject_check_and_history(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -298,16 +495,21 @@ class RejectCommand(unittest.TestCase):
             self.assertEqual(run("reject", "out", "2027-05-05")[0], 1)
 
             text = run("check", fares=may(24700))[1]
-            self.assertIn("1 trips fit. Cheapest: EUR 700.00", text)
+            self.assertIn("2 trips fit. Cheapest calendar price: EUR 700.00", text)
+            self.assertRegex(text, r"EUR 602\.99  checked by hand \w+ \d+, \d+ \(out\)")
             self.assertIn("EUR 247.00 (booking page: EUR 302.99)", text)
             text = run("history", "2027-05-05")[1]
             self.assertEqual(text.count("rejected (booking page: EUR 302.99)"), 2)
-            self.assertIn("rejected until", run("check", fares=may(24700))[1])
+            self.assertRegex(
+                run("check", fares=may(24700))[1], r"Rejected: JFK-OTP .* until \w+ \d+"
+            )
             self.assertIn("counts again", run("unreject", "out", "2027-05-05")[1])
             self.assertEqual(run("unreject", "out", "2027-05-05")[0], 1)
             self.assertIn("2 trips fit", run("check", fares=may(24700))[1])
             with self.assertRaises(SystemExit):
                 run("reject", "out", "2027-05-05", "302,99")
+            with self.assertRaises(SystemExit):
+                run("reject", "out", "2027-05-05", "0")
 
 
 if __name__ == "__main__":

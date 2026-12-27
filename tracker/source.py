@@ -35,11 +35,13 @@ class CheckFailed(Exception):
 class Fare:
     flight_date: date
     departure_time: str
-    price_cents: int | None  # None means sold out
+    price_cents: int | None  # None means sold out, or unknown if it was rejected
+    # Set when you rejected the calendar price. The price is then the one you entered.
+    rejected_on: date | None = None
 
     @property
     def sold_out(self) -> bool:
-        return self.price_cents is None
+        return self.price_cents is None and self.rejected_on is None
 
 
 @dataclass(frozen=True)

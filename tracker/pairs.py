@@ -17,8 +17,23 @@ class Trip:
     nights: int
 
     @property
-    def total_cents(self) -> int:
-        return self.outbound.price_cents + self.inbound.price_cents
+    def total_cents(self) -> int | None:
+        """None if a flight's price was rejected and you didn't enter another."""
+        prices = (self.outbound.price_cents, self.inbound.price_cents)
+        return None if None in prices else sum(prices)
+
+    @property
+    def price_source(self) -> str:
+        """Where the total comes from, with the older date if you checked both."""
+        legs = [("out", self.outbound), ("back", self.inbound)]
+        rejected = [(name, fare) for name, fare in legs if fare.rejected_on]
+        if not rejected:
+            return "calendar"
+        day = min(fare.rejected_on for _, fare in rejected)
+        names = " and ".join(name for name, _ in rejected)
+        known = self.total_cents is not None
+        what = "checked by hand" if known else "calendar price rejected"
+        return f"{what} {day:%b} {day.day}, {day.year} ({names})"
 
     @property
     def month(self) -> str:
@@ -36,7 +51,7 @@ def count_nights(outbound: date, inbound: date, count_from: str) -> int:
 
 
 def find_trips(calendar: FareCalendar, config: Config, today: date) -> list[Trip]:
-    """Every trip on sale that fits the config, cheapest first."""
+    """Every trip on sale that fits the config, cheapest first, unknown prices last."""
     first_day = max(config.earliest_departure, today)
     trips = []
     for out_day, out_fare in calendar.outbound.items():
@@ -50,7 +65,12 @@ def find_trips(calendar: FareCalendar, config: Config, today: date) -> list[Trip
                 trips.append(Trip(out_fare, back_fare, nights))
     return sorted(
         trips,
-        key=lambda t: (t.total_cents, t.outbound.flight_date, t.inbound.flight_date),
+        key=lambda t: (
+            t.total_cents is None,
+            t.total_cents or 0,
+            t.outbound.flight_date,
+            t.inbound.flight_date,
+        ),
     )
 
 

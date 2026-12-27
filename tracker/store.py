@@ -13,7 +13,7 @@ rejected_fares: calendar prices you found to be wrong. One applies from the chec
 """
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -191,8 +191,9 @@ def reject_fare(
     if price == booking_price_cents:
         raise RejectError("the booking price is the same as the calendar price")
 
-    # The price may have been wrong for several checks, so go back to the first one
-    # that an earlier, expired rejection doesn't already cover.
+    # The price may have been wrong for several checks, so go back to the first one.
+    # Never start before the previous rejection ended: two rejections covering one
+    # check would show it twice in date_history.
     first_check_id = database.execute(
         """
         SELECT MIN(fares.check_id)
@@ -208,7 +209,6 @@ def reject_fare(
           AND fares.check_id >= (
               SELECT COALESCE(MAX(ended_check_id), 0) FROM rejected_fares
               WHERE direction = :direction AND flight_date = :day
-                AND end_reason = 'expired'
           )
         """,
         {"direction": direction, "day": day.isoformat(), "price": price},
@@ -223,7 +223,10 @@ def reject_fare(
                 (*flight, price, booking_price_cents, saved_time, first_check_id),
             )
     except sqlite3.IntegrityError:
-        raise RejectError("that price is already rejected") from None
+        raise RejectError(
+            "that price is already rejected (to change your booking price,"
+            " unreject it first)"
+        ) from None
     return price
 
 
@@ -280,7 +283,10 @@ def open_rejections(database: sqlite3.Connection) -> list[sqlite3.Row]:
 def without_rejected(
     calendar: FareCalendar, rejections: list[sqlite3.Row]
 ) -> FareCalendar:
-    """The calendar minus prices you rejected. Call it after save_check."""
+    """The calendar minus prices you rejected, for lows and alerts.
+
+    Call it after save_check, which ends rejections that no longer apply.
+    """
     rejected = {(row["direction"], row["flight_date"]) for row in rejections}
     outbound, inbound = (
         {
@@ -294,6 +300,28 @@ def without_rejected(
         )
     )
     return FareCalendar(outbound, inbound)
+
+
+def with_booking_prices(
+    calendar: FareCalendar, rejections: list[sqlite3.Row]
+) -> FareCalendar:
+    """The calendar with rejected prices replaced by yours. Only for lists of trips.
+
+    Lows and alerts need without_rejected, so that they never use these prices.
+    """
+    listed = FareCalendar(dict(calendar.outbound), dict(calendar.inbound))
+    for row in rejections:
+        leg = listed.outbound if row["direction"] == OUTBOUND else listed.inbound
+        day = date.fromisoformat(row["flight_date"])
+        if day in leg:
+            leg[day] = replace(
+                leg[day],
+                price_cents=row["booking_price_cents"],
+                rejected_on=datetime.fromisoformat(row["rejected_at"])
+                .astimezone()
+                .date(),
+            )
+    return listed
 
 
 def _end_old_rejections(
@@ -436,6 +464,27 @@ def recent_checks(database: sqlite3.Connection, limit: int) -> list[sqlite3.Row]
         """,
         (limit,),
     ).fetchall()
+
+
+def all_checks(database: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every check, oldest first."""
+    return database.execute(
+        "SELECT id, checked_at, result, error FROM checks ORDER BY id"
+    ).fetchall()
+
+
+def saved_calendar(database: sqlite3.Connection, check_id: int) -> FareCalendar:
+    """The prices one check found."""
+    calendar = FareCalendar({}, {})
+    for row in database.execute(
+        "SELECT direction, flight_date, departure_time, price_cents FROM fares"
+        " WHERE check_id = ? AND result = 'fare_found'",
+        (check_id,),
+    ):
+        day = date.fromisoformat(row["flight_date"])
+        leg = calendar.outbound if row["direction"] == OUTBOUND else calendar.inbound
+        leg[day] = Fare(day, row["departure_time"], row["price_cents"])
+    return calendar
 
 
 def date_history(

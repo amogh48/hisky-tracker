@@ -21,8 +21,12 @@ def build_message(alerts: list[Alert], test: bool = False) -> tuple[str, str, st
     if alerts[0].kind == "failures":
         title = "HiSky checks are failing"
         small_print = "This does not mean there are no flights"
+    elif alerts[0].kind == "warning":
+        title = "HiSky tracker problem"
+        small_print = "The fare check itself worked"
     else:
-        updates = "1 fare update" if len(alerts) == 1 else f"{len(alerts)} fare updates"
+        count = sum(alert.kind != "warning" for alert in alerts)
+        updates = "1 fare update" if count == 1 else f"{count} fare updates"
         title = f"HiSky: {updates}"
         small_print = "Calendar price. Confirm on HiSky before booking"
     if test:
