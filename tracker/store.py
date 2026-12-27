@@ -15,6 +15,7 @@ rejected_fares: calendar prices you found to be wrong. One applies from the chec
 import sqlite3
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -90,7 +91,22 @@ REJECTION_COVERS_FARE = """
 
 
 class RejectError(Exception):
-    """The price can't be rejected."""
+    """The price can't be rejected. There may be an earlier price you meant instead."""
+
+    def __init__(self, message: str, earlier_price: int | None = None):
+        super().__init__(message)
+        self.earlier_price = earlier_price
+
+
+@dataclass(frozen=True)
+class PriceRun:
+    """Successful checks in a row that found the same price for a flight."""
+
+    price_cents: int | None  # None if there was no flight, or it was sold out
+    rejected: bool
+    first_check_id: int
+    first_checked_at: str
+    next_check_id: int | None  # the check that found something else, if any
 
 
 @dataclass(frozen=True)
@@ -171,81 +187,135 @@ def save_check(
     return check_id
 
 
+def price_runs(
+    database: sqlite3.Connection, direction: str, day: date
+) -> list[PriceRun]:
+    """A flight's saved prices, oldest first. Rejected and counted checks are apart."""
+    rows = database.execute(
+        f"""
+        SELECT check_id, checked_at, price_cents, EXISTS (
+                   SELECT 1 FROM rejected_fares AS rejected
+                   WHERE {REJECTION_COVERS_FARE}
+               ) AS is_rejected
+        FROM fares JOIN checks ON checks.id = fares.check_id
+        WHERE checks.result = 'ok' AND direction = ? AND flight_date = ?
+        ORDER BY check_id
+        """,
+        (direction, day.isoformat()),
+    )
+    groups = [
+        (price, bool(is_rejected), next(group))
+        for (price, is_rejected), group in groupby(
+            rows, key=lambda row: (row["price_cents"], row["is_rejected"])
+        )
+    ]
+    next_ids = [first["check_id"] for *_, first in groups[1:]] + [None]
+    return [
+        PriceRun(price, rejected, first["check_id"], first["checked_at"], next_id)
+        for (price, rejected, first), next_id in zip(groups, next_ids)
+    ]
+
+
+def last_counted_run(
+    runs: list[PriceRun], price_cents: int | None = None, below: int | None = None
+) -> PriceRun | None:
+    """The latest run that isn't rejected, at this price or below another one."""
+    return next(
+        (
+            run
+            for run in reversed(runs)
+            if run.price_cents is not None
+            and not run.rejected
+            and price_cents in (None, run.price_cents)
+            and (below is None or run.price_cents < below)
+        ),
+        None,
+    )
+
+
 def reject_fare(
     database: sqlite3.Connection,
     direction: str,
     day: date,
     booking_price_cents: int | None,
     rejected_at: datetime,
-) -> int:
-    """Reject the latest saved calendar price for a flight, and return that price."""
-    flight = (direction, day.isoformat())
-    latest = database.execute(
-        """
-        SELECT fares.result, price_cents
-        FROM fares JOIN checks ON checks.id = fares.check_id
-        WHERE checks.result = 'ok' AND direction = ? AND flight_date = ?
-        ORDER BY checks.id DESC LIMIT 1
-        """,
-        flight,
-    ).fetchone()
-    if latest is None or latest["result"] != "fare_found":
-        raise RejectError(f"there's no saved {direction} price for {day}")
-    price = latest["price_cents"]
-    if price == booking_price_cents:
-        raise RejectError("the booking price is the same as the calendar price")
+    was: int | None = None,
+) -> PriceRun:
+    """Reject the latest calendar price for a flight, or an earlier one ("was").
 
-    # The price may have been wrong for several checks, so go back to the first one.
-    # Never start before the previous rejection ended: two rejections covering one
-    # check would show it twice in date_history.
-    first_check_id = database.execute(
-        """
-        SELECT MIN(fares.check_id)
-        FROM fares JOIN checks ON checks.id = fares.check_id
-        WHERE checks.result = 'ok' AND direction = :direction AND flight_date = :day
-          AND fares.check_id > (
-              SELECT COALESCE(MAX(fares.check_id), 0)
-              FROM fares JOIN checks ON checks.id = fares.check_id
-              WHERE checks.result = 'ok'
-                AND direction = :direction AND flight_date = :day
-                AND price_cents IS NOT :price
-          )
-          AND fares.check_id >= (
-              SELECT COALESCE(MAX(ended_check_id), 0) FROM rejected_fares
-              WHERE direction = :direction AND flight_date = :day
-          )
-        """,
-        {"direction": direction, "day": day.isoformat(), "price": price},
-    ).fetchone()[0]
-    saved_time = rejected_at.astimezone(timezone.utc).isoformat(timespec="seconds")
-    try:
-        with database:
-            database.execute(
-                "INSERT INTO rejected_fares (direction, flight_date, price_cents,"
-                " booking_price_cents, rejected_at, first_check_id)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (*flight, price, booking_price_cents, saved_time, first_check_id),
+    The price may have been wrong for several checks, so the whole run is rejected.
+    """
+    runs = price_runs(database, direction, day)
+    if was is None:
+        earlier = last_counted_run(runs[:-1], below=booking_price_cents)
+        earlier_price = earlier and earlier.price_cents
+        if not runs or runs[-1].price_cents is None:
+            raise RejectError(
+                f"there's no saved {direction} price for {day}", earlier_price
             )
-    except sqlite3.IntegrityError:
+        run = runs[-1]
+        if run.price_cents == booking_price_cents:
+            raise RejectError(
+                "the booking price is the same as the calendar price", earlier_price
+            )
+    else:
+        if was == booking_price_cents:
+            raise RejectError("the booking price is the same as the one to reject")
+        run = last_counted_run(runs, was)
+        if run is None and all(run.price_cents != was for run in runs):
+            raise RejectError(f"no check found that {direction} price for {day}")
+    if run is None or run.rejected:
         raise RejectError(
             "that price is already rejected (to change your booking price,"
             " unreject it first)"
-        ) from None
-    return price
+        )
+
+    with database:
+        database.execute(
+            "INSERT INTO rejected_fares (direction, flight_date, price_cents,"
+            " booking_price_cents, rejected_at, first_check_id, ended_check_id,"
+            " end_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                direction,
+                day.isoformat(),
+                run.price_cents,
+                booking_price_cents,
+                rejected_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                run.first_check_id,
+                run.next_check_id,
+                None if run.next_check_id is None else "changed",
+            ),
+        )
+    return run
 
 
-def unreject_fare(database: sqlite3.Connection, direction: str, day: date) -> int:
-    """Take back a rejection, as if it never happened. Returns the price."""
+def unreject_fare(
+    database: sqlite3.Connection, direction: str, day: date, was: int | None = None
+) -> int:
+    """Take back a rejection, as if it never happened. Returns the price.
+
+    That is the one in force now, or the latest one for an earlier price ("was").
+    """
+    which = "ended_check_id IS NULL"
+    if was is not None:
+        which = "price_cents = :was AND ended_check_id IS NOT first_check_id"
     with database:
         row = database.execute(
-            "UPDATE rejected_fares"
-            " SET ended_check_id = first_check_id, end_reason = 'unrejected'"
-            " WHERE direction = ? AND flight_date = ? AND ended_check_id IS NULL"
-            " RETURNING price_cents",
-            (direction, day.isoformat()),
+            f"""
+            UPDATE rejected_fares
+            SET ended_check_id = first_check_id, end_reason = 'unrejected'
+            WHERE id = (
+                SELECT id FROM rejected_fares
+                WHERE direction = :direction AND flight_date = :day AND {which}
+                ORDER BY first_check_id DESC LIMIT 1
+            )
+            RETURNING price_cents
+            """,
+            {"direction": direction, "day": day.isoformat(), "was": was},
         ).fetchone()
     if row is None:
-        raise RejectError(f"no {direction} price for {day} is rejected right now")
+        when = "right now" if was is None else "at that price"
+        raise RejectError(f"no {direction} price for {day} is rejected {when}")
     return row["price_cents"]
 
 

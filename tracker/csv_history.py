@@ -188,7 +188,7 @@ def _read_checks() -> dict[str, list[tuple[str, tuple]]]:
 
 
 def _read_rejections() -> list[tuple[str, tuple]]:
-    """Every rejection, oldest first, and where it was in the file."""
+    """Every rejection, by the first check it covers, and where it was in the file."""
     rejections = []
     for place, row in _read_rows(FOLDER / "rejections.csv", REJECTION_COLUMNS):
         rejected_at, direction, day, cents, booking, first, ended, reason = row
@@ -218,7 +218,8 @@ def _read_rejections() -> list[tuple[str, tuple]]:
                 ),
             )
         )
-    return sorted(rejections, key=lambda item: item[1][0])
+    # Not by when you rejected them: that can be long after the price disappeared.
+    return sorted(rejections, key=lambda item: (item[1][5], item[1][0]))
 
 
 def _restore_rejections(

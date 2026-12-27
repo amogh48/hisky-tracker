@@ -37,6 +37,9 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - A rejection covers one flight at one price. It ends when the calendar changes, when
   the user takes it back, or at the first successful check after 24 hours. That last
   case sends one recheck alert, and then the price counts again.
+- A wrong price can be gone before the user rejects it. `reject --was PRICE` rejects it
+  afterwards. Only suggest an earlier price, never reject it automatically: it may have
+  been real.
 - Rejections live in `rejected_fares`. Never edit or delete rows in `fares` to correct
   a price: they record what the calendar said.
 

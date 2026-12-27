@@ -82,7 +82,14 @@ This lasts for 24 hours, or until the calendar shows something else for that fli
 24 hours, you get one alert to recheck it, and it counts again unless you reject it
 again. The saved history always keeps the original price.
 
-Rejected the wrong fare? Take it back:
+If the calendar has already changed, add the wrong price it showed. Otherwise that price
+stays the lowest on record, and can hide a real drop:
+
+```powershell
+.\.venv\Scripts\python.exe -m tracker reject out 2027-05-14 302.99 --was 246.99
+```
+
+Rejected the wrong fare? Take it back, with `--was` if the calendar has changed since:
 
 ```powershell
 .\.venv\Scripts\python.exe -m tracker unreject out 2027-05-21

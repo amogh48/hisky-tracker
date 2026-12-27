@@ -260,10 +260,10 @@ class RejectionsInCsv(TemporaryFiles):
     def fail_check(self, hours):
         self.save(None, NOW + timedelta(hours=hours), "offline")
 
-    def reject(self, hours, price=30300):
+    def reject(self, hours, price=30300, was=None):
         with contextlib.closing(store.open_database()) as database:
             when = NOW + timedelta(hours=hours)
-            store.reject_fare(database, store.OUTBOUND, MAY_5, price, when)
+            store.reject_fare(database, store.OUTBOUND, MAY_5, price, when, was)
 
     def export(self):
         with contextlib.closing(store.open_database()) as database:
@@ -279,7 +279,7 @@ class RejectionsInCsv(TemporaryFiles):
                 for row in database.execute(
                     "SELECT direction, flight_date, price_cents, booking_price_cents,"
                     " rejected_at, first_check_id, ended_check_id, end_reason"
-                    " FROM rejected_fares ORDER BY id"
+                    " FROM rejected_fares ORDER BY first_check_id, rejected_at"
                 )
             ]
 
@@ -317,6 +317,18 @@ class RejectionsInCsv(TemporaryFiles):
         self.assertEqual(self.lows(), [60300, 70000, 60300])
         text = self.run_check(may(28000), NOW + timedelta(hours=36))[1][1]
         self.assertIn("May new overall low €580.00", text)
+
+    def test_a_late_rejection_of_older_checks_survives_a_rebuild(self):
+        self.check(24700, 0)
+        self.check(30300, 12)
+        self.check(25000, 24)
+        self.reject(25)
+        self.reject(26, was=24700)
+        self.export()
+        before = (self.rejections(), self.lows())
+        self.assertEqual(before[1], [70000, 60300, 70000])
+        rebuild_database(NOW)
+        self.assertEqual((self.rejections(), self.lows()), before)
 
     # Four separate tests, so that they can run at the same time.
     def test_random_histories_1(self):
@@ -373,9 +385,11 @@ class RejectionsInCsv(TemporaryFiles):
             if chance.random() < 0.4:
                 price = chance.choice([None, 31000])
                 when += timedelta(hours=1)
-                store.reject_fare(database, store.OUTBOUND, MAY_5, price, when)
+                was = chance.choice([None, 24700, 30300])
+                store.reject_fare(database, store.OUTBOUND, MAY_5, price, when, was)
             if chance.random() < 0.15:
-                store.unreject_fare(database, store.OUTBOUND, MAY_5)
+                was = chance.choice([None, 24700, 30300])
+                store.unreject_fare(database, store.OUTBOUND, MAY_5, was)
         if chance.random() < 0.7:  # some exports fail
             export_checks(database)
             export_rejections(database)
