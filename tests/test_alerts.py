@@ -14,7 +14,12 @@ from unittest.mock import patch
 
 from tracker import __main__ as commands
 from tracker import store
-from tracker.alerts import Alert, find_alerts, find_failure_alert
+from tracker.alerts import (
+    Alert,
+    find_alerts,
+    find_failure_alert,
+    find_missing_flights,
+)
 from tracker.config import Config
 from tracker.demo import SCENARIOS, run_scenario
 from tracker.notify import NotificationError, build_message
@@ -218,7 +223,7 @@ class WhichFlightDropped(unittest.TestCase):
         self.db = store.open_database(Path(":memory:"))
         self.addCleanup(self.db.close)
 
-    def check(self, out, back, config=CONFIG, handled=True):
+    def check(self, out, back, config=CONFIG, handled=True, when=NOW):
         """Run a check and return its alerts."""
         legs = [
             {
@@ -227,7 +232,7 @@ class WhichFlightDropped(unittest.TestCase):
             }
             for leg in (out, back)
         ]
-        check_id = store.save_check(self.db, config, NOW, FareCalendar(*legs))
+        check_id = store.save_check(self.db, config, when, FareCalendar(*legs))
         fares = store.without_rejected(
             FareCalendar(*legs), store.open_rejections(self.db)
         )
@@ -278,12 +283,12 @@ class WhichFlightDropped(unittest.TestCase):
         (alert,) = self.check({5: 303}, {12: 260})
         self.assertIn("Only the Apr 12 return dropped: €260.00, was €300.00", alert.detail)
 
-    def test_an_expired_rejection_is_not_counted_as_another_drop(self):
+    def test_a_reminder_is_not_counted_as_another_drop(self):
         self.check({5: 303, 19: 303}, {12: 300, 26: 300})
         self.check({5: 303, 19: 303}, {12: 252, 26: 300})
-        early = NOW - timedelta(hours=25)
-        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, early)
-        drop, recheck = self.check({5: 303, 19: 303}, {12: 252, 26: 290})
+        store.reject_fare(self.db, store.INBOUND, date(2027, 4, 12), None, NOW)
+        later = NOW + timedelta(hours=25)
+        drop, recheck = self.check({5: 303, 19: 303}, {12: 252, 26: 290}, when=later)
         self.assertIn("Only the Apr 26 return dropped", drop.detail)
         self.assertIn("Recheck", recheck.text)
 
@@ -313,6 +318,102 @@ class WhichFlightDropped(unittest.TestCase):
         self.assertEqual(build_message([first, second, second])[1], "a\nb\nb")
         dates = Alert("new_dates", "n", "a long list")
         self.assertEqual(build_message([dates])[1], "n")
+
+
+class MissingFlights(unittest.TestCase):
+    """20 flights each way, on the first 10 days of April and May."""
+
+    DAYS = [date(2027, month, day) for month in (4, 5) for day in range(1, 11)]
+
+    def setUp(self):
+        self.db = store.open_database(Path(":memory:"))
+        self.addCleanup(self.db.close)
+
+    def check(self, out, back=DAYS, when=NOW, handled=True, sold_out=()):
+        legs = [
+            {day: Fare(day, "13:50", None if day in sold_out else 30000) for day in leg}
+            for leg in (out, back)
+        ]
+        check_id = store.save_check(self.db, CONFIG, when, FareCalendar(*legs))
+        alerts = find_missing_flights(self.db, check_id)
+        if handled:
+            store.mark_handled(self.db, check_id, [])
+        return [alert.text for alert in alerts]
+
+    def test_the_limit_is_five_flights_and_ten_percent(self):
+        self.assertEqual(self.check(self.DAYS), [])  # nothing to compare with
+        self.assertEqual(self.check(self.DAYS[4:]), [])
+        self.check(self.DAYS)
+        self.assertEqual(
+            self.check(self.DAYS[5:]),
+            ["5 of 40 flights are gone from the calendar (Apr 2027)"],
+        )
+        many = [date(2027, 6, 1) + timedelta(days=n) for n in range(60)]
+        self.check(many, many)
+        self.assertEqual(self.check(many[11:], many), [])  # 11 of 120
+        self.check(many, many)
+        self.assertEqual(len(self.check(many[12:], many)), 1)  # 12 of 120
+
+    def test_a_canceled_month_warns_once(self):
+        self.check(self.DAYS)
+        april = self.DAYS[:10]
+        self.assertEqual(
+            self.check(april, april),
+            ["20 of 40 flights are gone from the calendar (May 2027)"],
+        )
+        self.assertEqual(self.check(april, april), [])
+        self.assertEqual(self.check(self.DAYS), [])  # and they may come back
+
+    def test_it_warns_again_if_the_notification_failed(self):
+        self.check(self.DAYS)
+        for handled in (False, True):
+            self.assertEqual(len(self.check([], handled=handled)), 1)
+        self.assertEqual(self.check([]), [])
+
+    def test_failed_checks_say_nothing_about_flights(self):
+        self.check(self.DAYS)
+        failed = store.save_check(self.db, CONFIG, NOW, None, "offline")
+        store.mark_handled(self.db, failed, [])
+        self.assertEqual(self.check(self.DAYS), [])
+        self.assertEqual(len(self.check([])), 1)
+
+    def test_dates_that_passed_and_sold_out_flights_are_not_missing(self):
+        self.check(self.DAYS)
+        later = datetime(2027, 5, 1, 12, tzinfo=timezone.utc)
+        self.assertEqual(self.check(self.DAYS[10:], self.DAYS[10:], when=later), [])
+        self.assertEqual(self.check(self.DAYS, sold_out=self.DAYS, when=later), [])
+
+    def test_the_whole_command_sends_it_in_the_same_notification(self):
+        config = replace(CONFIG, target_cents=60100)
+        shown = []
+        with (
+            patch.object(commands, "open_database", return_value=self.db),
+            patch.object(commands, "closing", contextlib.nullcontext),
+            patch.object(commands, "update_report"),
+            patch.object(commands, "export_history", return_value=[]),
+            patch.object(commands, "write_log"),
+            patch.object(commands, "show", side_effect=lambda *parts: shown.append(parts)),
+            patch.object(commands, "get_calendar") as get_calendar,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.check(self.DAYS)
+            leg = {day: Fare(day, "13:50", 30000) for day in self.DAYS}
+            april = dict(list(leg.items())[:10])
+            get_calendar.return_value = FareCalendar(april, april)
+            commands.run_check(CONFIG)
+            commands.run_check(CONFIG)
+            self.assertEqual(len(shown), 1)
+            self.assertEqual(shown[0][0], "HiSky flights are missing")
+            self.assertIn("20 of 40 flights are gone", shown[0][1])
+            self.assertIn("may have cut them", shown[0][1])
+
+            get_calendar.return_value = FareCalendar(leg, leg)
+            commands.run_check(CONFIG)
+            get_calendar.return_value = FareCalendar(april, april)
+            commands.run_check(config)
+            self.assertEqual(len(shown), 2)
+            self.assertEqual(shown[1][0], "HiSky: 1 fare update")
+            self.assertIn("20 of 40 flights are gone", shown[1][1])
 
 
 class SendingNotifications(unittest.TestCase):

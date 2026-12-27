@@ -34,9 +34,15 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - Neither the rejected price nor the hand-entered one counts toward monthly lows, the
   overall low, target alerts or the price history. Use `with_booking_prices` only for
   lists of trips, and `without_rejected` for everything else.
-- A rejection covers one flight at one price. It ends when the calendar changes, when
-  the user takes it back, or at the first successful check after 24 hours. That last
-  case sends one recheck alert, and then the price counts again.
+- A rejection covers one flight at one price. It ends only when the calendar changes or
+  the user takes it back. After 24 hours there's one reminder to look again, and the
+  price stays rejected. It used to count again by itself, so one missed reminder let a
+  wrong price hide real drops.
+- `expired` in `end_reason` means that the user rejected the same price again after the
+  reminder, and a newer row took over.
+- A wrong price can be gone before the user rejects it. `reject --was PRICE` rejects it
+  afterwards. Only suggest an earlier price, never reject it automatically: it may have
+  been real.
 - Rejections live in `rejected_fares`. Never edit or delete rows in `fares` to correct
   a price: they record what the calendar said.
 
@@ -45,6 +51,9 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - Keep `fare_found`, `no_flight`, `sold_out` and `check_failed` apart. A failed check
   says nothing about whether flights exist.
 - If the page can't be read completely, fail the check. Don't skip dates silently.
+- A page can be readable and still be missing flights. If at least 10% of the listed
+  flights (and at least 5) are gone since the last handled check, warn, but don't fail
+  the check. A real schedule cut would make every later check fail.
 - Money is stored as whole euro cents, and times as UTC.
 - `data/fares.db` is what the tracker uses. `history/*.csv` is a copy of the fares from
   successful checks, identified by `checked_at`. Keep the `no_flight` rows: the alert

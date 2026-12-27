@@ -59,6 +59,9 @@ A price alert also says which flight dropped, so you know what to check on HiSky
 the Apr 5 return dropped" means that no other flight in the calendar got cheaper. Be
 extra careful with those: the first wrong prices looked like that.
 
+You also get a warning when at least 10% of the flights disappear from the calendar at
+once. HiSky may have cut them, or the page may have been incomplete.
+
 The full list is kept in `data/alerts.log`. Try it with made-up data:
 
 ```powershell
@@ -78,11 +81,23 @@ The flight's trips stay in the lists at your price, labeled "checked by hand" wi
 date. If you leave the price out, they are listed last, with "price unknown". Neither
 price counts towards lows, alerts or the price history.
 
-This lasts for 24 hours, or until the calendar shows something else for that flight. If the price is still there at the first check after
-24 hours, you get one alert to recheck it, and it counts again unless you reject it
-again. The saved history always keeps the original price.
+This lasts until the calendar shows something else for that flight. If the price is still
+there after 24 hours, you get one reminder to look again:
 
-Rejected the wrong fare? Take it back:
+- Still wrong? Do nothing, and it stays rejected. Reject it again if you want your newer
+  price and date in the lists, and another reminder a day later.
+- Does HiSky now charge that price? Take the rejection back, as shown below.
+
+The saved history always keeps the original price.
+
+If the calendar has already changed, add the wrong price it showed. Otherwise that price
+stays the lowest on record, and can hide a real drop:
+
+```powershell
+.\.venv\Scripts\python.exe -m tracker reject out 2027-05-14 302.99 --was 246.99
+```
+
+Rejected the wrong fare? Take it back, with `--was` if the calendar has changed since:
 
 ```powershell
 .\.venv\Scripts\python.exe -m tracker unreject out 2027-05-21

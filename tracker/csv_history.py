@@ -188,7 +188,7 @@ def _read_checks() -> dict[str, list[tuple[str, tuple]]]:
 
 
 def _read_rejections() -> list[tuple[str, tuple]]:
-    """Every rejection, oldest first, and where it was in the file."""
+    """Every rejection, by the first check it covers, and where it was in the file."""
     rejections = []
     for place, row in _read_rows(FOLDER / "rejections.csv", REJECTION_COLUMNS):
         rejected_at, direction, day, cents, booking, first, ended, reason = row
@@ -218,7 +218,8 @@ def _read_rejections() -> list[tuple[str, tuple]]:
                 ),
             )
         )
-    return sorted(rejections, key=lambda item: item[1][0])
+    # Not by when you rejected them: that can be long after the price disappeared.
+    return sorted(rejections, key=lambda item: (item[1][5], item[1][0]))
 
 
 def _restore_rejections(
@@ -269,7 +270,7 @@ def _end_if_outdated(database: sqlite3.Connection, number: int) -> None:
         "SELECT * FROM rejected_fares WHERE id = ?", (number,)
     ).fetchone()
     for check in database.execute(
-        "SELECT id, checked_at, price_cents FROM checks LEFT JOIN fares"
+        "SELECT id, price_cents FROM checks LEFT JOIN fares"
         " ON check_id = id AND direction = ? AND flight_date = ?"
         " WHERE id >= ? ORDER BY id",
         (
@@ -278,8 +279,7 @@ def _end_if_outdated(database: sqlite3.Connection, number: int) -> None:
             rejection["first_check_id"],
         ),
     ).fetchall():
-        checked_at = datetime.fromisoformat(check["checked_at"])
-        reason = store.why_rejection_ends(rejection, check["price_cents"], checked_at)
+        reason = store.why_rejection_ends(rejection, check["price_cents"])
         if reason:
             database.execute(
                 "UPDATE rejected_fares SET ended_check_id = ?, end_reason = ?"

@@ -201,11 +201,11 @@ def _rejections(rejections: list[sqlite3.Row]) -> str:
     for row in rejections:
         booking = row["booking_price_cents"]
         note = "" if booking is None else f" (booking page: {euros(booking)})"
-        until = store.rejection_expires(row).isoformat()
         items.append(
             f"<li>{LEG_NAMES[row['direction']]} on "
             f"{_day(date.fromisoformat(row['flight_date']))}, calendar price "
-            f"{euros(row['price_cents'])}{note}, rejected until {_when(until)}</li>"
+            f"{euros(row['price_cents'])}{note}, rejected on "
+            f"{_when(row['rejected_at'])}</li>"
         )
     return (
         "<p>You rejected these calendar prices. They, and the prices you entered "

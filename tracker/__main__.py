@@ -6,6 +6,7 @@
     pair OUT BACK          price one trip, for example 2027-03-29 2027-04-05
     reject out DATE PRICE  ignore a calendar price that the booking page doesn't honor
     unreject out DATE      take a rejection back
+                           (both take --was PRICE, for a price that has changed since)
     report                 rebuild report.html from the saved checks and open it
     rebuild                make a new fares.db from the CSV files in history
     test-notify            show a notification using made-up data
@@ -22,7 +23,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from . import csv_history, store
-from .alerts import Alert, find_alerts, find_failure_alert
+from .alerts import Alert, find_alerts, find_failure_alert, find_missing_flights
 from .config import Config, ConfigError, load_config
 from .demo import SCENARIOS, run_scenario
 from .notify import NotificationError, build_message, show, write_log
@@ -65,7 +66,7 @@ def main() -> int:
     )
     reject = commands.add_parser(
         "reject",
-        help="ignore a flight's calendar price for a day, or until it changes",
+        help="ignore a flight's calendar price until it changes",
     )
     unreject = commands.add_parser("unreject", help="take a rejection back")
     for command in (reject, unreject):
@@ -73,6 +74,12 @@ def main() -> int:
             "leg", choices=LEGS, help="out is JFK to OTP, back is OTP to JFK"
         )
         command.add_argument("date", type=_date_argument, metavar="DATE")
+        command.add_argument(
+            "--was",
+            type=_price_argument,
+            metavar="PRICE",
+            help="an earlier calendar price, if it has changed since",
+        )
     reject.add_argument(
         "booking_price",
         nargs="?",
@@ -105,9 +112,11 @@ def main() -> int:
         if args.command == "history":
             return run_history(args.date)
         if args.command == "reject":
-            return run_reject(LEGS[args.leg], args.date, args.booking_price)
+            return run_reject(
+                LEGS[args.leg], args.date, args.booking_price, args.was
+            )
         if args.command == "unreject":
-            return run_unreject(LEGS[args.leg], args.date)
+            return run_unreject(LEGS[args.leg], args.date, args.was)
         if args.command == "rebuild":
             return run_rebuild()
         if args.command == "test-notify":
@@ -125,6 +134,15 @@ def main() -> int:
         print("This does not mean there are no flights.", file=sys.stderr)
     except store.RejectError as error:
         print(f"Nothing changed: {error}", file=sys.stderr)
+        if error.earlier_price is not None:
+            print(
+                f"The calendar showed {_money(error.earlier_price)} before. If that's"
+                " the wrong price, reject it with:\n  "
+                + _reject_command(
+                    LEGS[args.leg], args.date, args.booking_price, error.earlier_price
+                ),
+                file=sys.stderr,
+            )
     except csv_history.HistoryError as error:
         print(f"Nothing rebuilt: {error}", file=sys.stderr)
     return 1
@@ -178,10 +196,10 @@ def run_check(config: Config) -> int:
         print_rejections(rejections)
         print(f"Saved as check {check_id}.")
         # Export first, so that a problem can go in this check's one notification.
-        warnings = export_history(database)
+        warnings = find_missing_flights(database, check_id) + export_history(database)
         alerts = find_alerts(database, config, check_id, calendar, trips)
         send_alerts(database, check_id, checked_at, alerts, warnings)
-        if not alerts:
+        if not alerts and not warnings:
             print("Nothing new to tell you about.")
         update_report(database, config)
     return 0
@@ -240,7 +258,7 @@ def send_alerts(
     The check is already saved, but only marked as handled at the very end. If the
     process dies in between, the next check compares prices as if this one never
     happened. That can repeat an alert, but doesn't skip news that is still true.
-    Warnings about the tracker itself are shown too, but aren't part of the history.
+    Warnings are shown too, but they aren't saved in the database.
     """
     messages = [*alerts, *(warnings or [])]
     if messages:
@@ -263,21 +281,34 @@ def send_alerts(
     mark_handled(database, check_id, alerts)
 
 
-def run_reject(direction: str, day: date, booking_price_cents: int | None) -> int:
+def run_reject(
+    direction: str, day: date, booking_price_cents: int | None, was: int | None = None
+) -> int:
     with closing(open_database()) as database:
         now = datetime.now(timezone.utc)
-        price = store.reject_fare(database, direction, day, booking_price_cents, now)
+        run = store.reject_fare(database, direction, day, booking_price_cents, now, was)
+        price = run.price_cents
         print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
-        print("It won't count for 24 hours, or until the calendar shows something else.")
-        print("If it's still there after that, you'll get one alert to recheck it.")
+        if run.next_check_id is None:
+            print("It won't count until the calendar shows something else.")
+            print("If it's still there after 24 hours, you'll get one reminder.")
+        else:
+            print("The calendar has changed since, so this only corrects the lows.")
+        other = store.last_counted_run(store.price_runs(database, direction, day), price)
+        if other:
+            print(
+                f"It had the same price from {_local_time(other.first_checked_at)}, and"
+                " that still counts. To reject that too:\n  "
+                + _reject_command(direction, day, booking_price_cents, price)
+            )
         export_history(database)
         update_report(database, load_config())
     return 0
 
 
-def run_unreject(direction: str, day: date) -> int:
+def run_unreject(direction: str, day: date, was: int | None = None) -> int:
     with closing(open_database()) as database:
-        price = store.unreject_fare(database, direction, day)
+        price = store.unreject_fare(database, direction, day, was)
         print(f"{direction} on {_day(day)} at {_money(price)} counts again.")
         export_history(database)
         update_report(database, load_config())
@@ -308,7 +339,7 @@ def print_rejections(rejections: list[sqlite3.Row]) -> None:
         print(
             f"Rejected: {row['direction']} on {_day(day)}, calendar price "
             f"{_money(row['price_cents'])}{_booking_note(row['booking_price_cents'])}"
-            f", until {store.rejection_expires(row).astimezone():%b %d, %H:%M}"
+            f", rejected on {_local_time(row['rejected_at'])}"
         )
 
 
@@ -506,6 +537,20 @@ def _price_argument(text: str) -> int:
     if cents == 0:
         raise argparse.ArgumentTypeError("the price must be more than 0")
     return cents
+
+
+def _reject_command(
+    direction: str, day: date, booking_price_cents: int | None, was: int
+) -> str:
+    leg = next(name for name, value in LEGS.items() if value == direction)
+    booking, was_text = (
+        "" if cents is None else f" {cents // 100}.{cents % 100:02}"
+        for cents in (booking_price_cents, was)
+    )
+    return (
+        rf".\.venv\Scripts\python.exe -m tracker reject {leg} {day}{booking}"
+        f" --was{was_text}"
+    )
 
 
 def _booking_note(cents: int | None) -> str:
