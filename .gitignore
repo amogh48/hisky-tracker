@@ -1,0 +1,9 @@
+# Python
+.venv/
+__pycache__/
+
+# Secrets (none needed so far, but never commit them)
+.env
+
+# The tracker's database, logs and report
+data/

@@ -1,0 +1,200 @@
+"""Decides what is worth telling you about after each check.
+
+A check is compared with earlier checks that were "handled": their news, if any,
+was shown to you. If a notification can't be shown, the check stays unhandled and
+its news comes up again next time, as long as it's still true.
+"""
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import date
+
+from . import store
+from .config import Config
+from .pairs import Trip, cheapest_by_month
+from .source import FareCalendar
+
+
+@dataclass(frozen=True)
+class Alert:
+    kind: str  # "price", "new_dates" or "failures"
+    text: str
+    detail: str = ""  # extra information for the log
+    month: str | None = None
+    total_cents: int | None = None
+    target_cents: int | None = None  # set when the price is below your target
+
+
+def find_alerts(
+    database: sqlite3.Connection,
+    config: Config,
+    check_id: int,
+    calendar: FareCalendar,
+    trips: list[Trip],
+) -> list[Alert]:
+    """News from a check that worked, biggest first.
+
+    Leave rejected fares out of the calendar and trips. Trips are cheapest first.
+    """
+    history = store.month_lows(database, config, check_id)
+    lows: dict[str, int] = {}
+    for check in history:
+        if check.handled:
+            for month, total in check.lows.items():
+                lows[month] = min(total, lows.get(month, total))
+
+    # Only the cheapest trip of all can be a new overall low.
+    best = trips[0] if trips else None
+    if best and not (lows and best.total_cents < min(lows.values())):
+        best = None
+
+    prices = []
+    for month, trip in cheapest_by_month(trips).items():
+        alert = _price_alert(database, config, history, lows.get(month), trip, best)
+        if alert:
+            drop = lows.get(month, trip.total_cents) - trip.total_cents
+            prices.append((trip is not best, -drop, month, alert))
+    alerts = [alert for *_, alert in sorted(prices, key=lambda item: item[:3])]
+
+    new_dates = _new_dates_alert(database, check_id, calendar, trips, lows, best)
+    if new_dates:
+        alerts.append(new_dates)
+    return alerts
+
+
+def find_failure_alert(
+    database: sqlite3.Connection, config: Config, reason: str
+) -> list[Alert]:
+    """One alert when checks keep failing, then silence until one works."""
+    failures, already_told = store.failures_in_a_row(database)
+    if failures < config.failed_checks_before_alert or already_told:
+        return []
+    checks = "check" if failures == 1 else f"{failures} checks"
+    text = f"The last {checks} failed, so prices may be out of date"
+    return [Alert("failures", text, f"Latest reason: {reason}")]
+
+
+def _price_alert(
+    database: sqlite3.Connection,
+    config: Config,
+    history: list[store.MonthLows],
+    previous_low: int | None,
+    trip: Trip,
+    best: Trip | None,
+) -> Alert | None:
+    total = trip.total_cents
+    # A month's first prices are its starting point, not a new low.
+    new_low = previous_low is not None and total < previous_low
+    target = config.target_cents
+    below_target = target is not None and total < target
+
+    if not new_low and not (
+        below_target and _target_is_news(database, history, trip, target)
+    ):
+        return None
+
+    month = f"{trip.outbound.flight_date:%b}"
+    dates = _date_range(trip.outbound.flight_date, trip.inbound.flight_date)
+    if new_low:
+        label = "new overall low" if trip is best else "new low"
+        text = f"{month} {label} {euros(total)} ({dates}), was {euros(previous_low)}"
+        if below_target:
+            text += ", below target"
+    else:
+        text = f"{month} {euros(total)} is below your target ({dates})"
+    return Alert(
+        "price",
+        text,
+        month=trip.month,
+        total_cents=total,
+        target_cents=target if below_target else None,
+    )
+
+
+def _target_is_news(
+    database: sqlite3.Connection,
+    history: list[store.MonthLows],
+    trip: Trip,
+    target: int,
+) -> bool:
+    lows = {check.check_id: check.lows.get(trip.month) for check in history}
+    # Skip alerts whose price no longer counts, because you rejected it since.
+    last = next(
+        (
+            alert
+            for alert in store.target_alerts(database, trip.month, target)
+            if lows.get(alert["check_id"]) == alert["total_cents"]
+        ),
+        None,
+    )
+    if last is None or trip.total_cents < last["total_cents"]:
+        return True
+    # Did the price go back above the target since we last told you?
+    return any(
+        check.lows.get(trip.month, target) >= target
+        for check in history
+        if check.check_id > last["check_id"]
+    )
+
+
+def _new_dates_alert(
+    database: sqlite3.Connection,
+    check_id: int,
+    calendar: FareCalendar,
+    trips: list[Trip],
+    lows: dict[str, int],
+    best: Trip | None,
+) -> Alert | None:
+    never_on_sale = store.dates_never_on_sale(database, check_id)
+    new_out, new_back = (
+        [
+            day
+            for day, fare in sorted(fares.items())
+            if not fare.sold_out and (direction, day.isoformat()) in never_on_sale
+        ]
+        for direction, fares in (
+            (store.OUTBOUND, calendar.outbound),
+            (store.INBOUND, calendar.inbound),
+        )
+    )
+    days = sorted({*new_out, *new_back})
+    if not days:
+        return None
+
+    if len(days) == 1:
+        text = f"1 new date on sale ({_day(days[0])})"
+    else:
+        text = f"{len(days)} new dates on sale ({_day(days[0])} to {_day(days[-1])})"
+    cheapest = next(
+        (
+            trip
+            for trip in trips
+            if trip.outbound.flight_date in new_out
+            or trip.inbound.flight_date in new_back
+        ),
+        None,
+    )
+    if cheapest:
+        text += f", from {euros(cheapest.total_cents)}"
+        if cheapest is best and cheapest.month not in lows:
+            text += ", new overall low"
+
+    detail = ". ".join(
+        f"{name}: {', '.join(map(_day, dates))}"
+        for name, dates in (("JFK to OTP", new_out), ("OTP to JFK", new_back))
+        if dates
+    )
+    return Alert("new_dates", text, detail)
+
+
+def euros(cents: int) -> str:
+    return f"€{cents // 100:,}.{cents % 100:02}"
+
+
+def _day(day: date) -> str:
+    return f"{day:%b} {day.day}"
+
+
+def _date_range(first: date, last: date) -> str:
+    same_month = (first.year, first.month) == (last.year, last.month)
+    return f"{_day(first)} → {last.day if same_month else _day(last)}"

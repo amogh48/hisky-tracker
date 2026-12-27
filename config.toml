@@ -1,0 +1,21 @@
+# Settings for the HiSky fare tracker. Edit, save, and run it again.
+# Dates are written year-month-day, without quotes.
+
+[trip]
+earliest_departure = 2027-03-29   # first day you could leave JFK
+latest_return      = 2027-12-31   # last day you could fly back from Bucharest
+
+min_nights = 4
+max_nights = 7
+
+# "arrival"   = nights in Romania (the night on the plane doesn't count)
+# "departure" = nights away from home (the night on the plane counts)
+count_nights_from = "arrival"
+
+[alerts]
+# To hear when a round trip costs less than a certain price, remove the # from
+# the next line and set your price in euros.
+# target_price = 550
+
+# Tell me after this many failed checks in a row.
+failed_checks_before_alert = 3
