@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+
+# Secrets (none needed so far, but never commit them)
+.env
+
+# The tracker's database, logs and report
+data/
+
+# Personal notes for Claude Code
+CLAUDE.local.md
+
+# Unfinished CSV files, left only by a crash
+history/*.tmp
