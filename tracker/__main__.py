@@ -112,14 +112,14 @@ def main() -> int:
             return run_rebuild()
         if args.command == "test-notify":
             return run_test_notification(args.kind)
-        config = load_config()
         if args.command == "check":
-            return run_check(config)
+            return check_or_notify()
+        config = load_config()
         if args.command == "report":
             return run_report(config)
         return run_pairs(config, date_pairs)
-    except ConfigError as error:
-        print(f"Problem in config.toml: {error}", file=sys.stderr)
+    except (ConfigError, sqlite3.Error) as error:
+        print(_describe_problem(error), file=sys.stderr)
     except CheckFailed as error:
         print(f"CHECK FAILED: {error}", file=sys.stderr)
         print("This does not mean there are no flights.", file=sys.stderr)
@@ -127,9 +127,30 @@ def main() -> int:
         print(f"Nothing changed: {error}", file=sys.stderr)
     except csv_history.HistoryError as error:
         print(f"Nothing rebuilt: {error}", file=sys.stderr)
-    except sqlite3.Error as error:
-        print(f"Problem with the saved history: {error}", file=sys.stderr)
     return 1
+
+
+def check_or_notify() -> int:
+    """Run a check. If it can't run, say so, because nobody sees a scheduled one."""
+    try:
+        return run_check(load_config())
+    except CheckFailed:
+        raise  # it was saved, and repeated failures have their own alert
+    except Exception as error:
+        problem = Alert("stopped", _describe_problem(error))
+        shown = None
+        try:
+            show(*build_message([problem]))
+        except NotificationError as notification_error:
+            shown = str(notification_error)
+            print(f"Couldn't show the notification: {shown}", file=sys.stderr)
+        try:
+            log_path = store.DB_PATH.with_name("alerts.log")
+            log_path.parent.mkdir(exist_ok=True)
+            write_log(log_path, datetime.now(timezone.utc), [problem], shown)
+        except OSError as log_error:
+            print(f"Couldn't write alerts.log: {log_error}", file=sys.stderr)
+        raise
 
 
 def run_check(config: Config) -> int:
@@ -167,15 +188,20 @@ def run_check(config: Config) -> int:
 
 
 def export_history(database: sqlite3.Connection) -> list[Alert]:
-    """Add the check to the CSV files. A problem here becomes a warning."""
-    try:
-        csv_history.export_checks(database)
-    except Exception as error:
-        print(f"Couldn't update the CSV history: {error}", file=sys.stderr)
-        text = "Couldn't add this check to the CSV history"
-        detail = f"The next check will try again. Reason: {error}"
-        return [Alert("warning", text, detail)]
-    return []
+    """Bring the CSV files up to date. Problems become one warning."""
+    problems = []
+    # One file being locked shouldn't stop the other from being saved.
+    for export in (csv_history.export_checks, csv_history.export_rejections):
+        try:
+            export(database)
+        except Exception as error:
+            problems.append(str(error))
+    if not problems:
+        return []
+    reasons = "; ".join(problems)
+    print(f"Couldn't update the CSV history: {reasons}", file=sys.stderr)
+    detail = f"The next check will try again. Reason: {reasons}"
+    return [Alert("warning", "Couldn't update the CSV history", detail)]
 
 
 def update_report(database: sqlite3.Connection, config: Config) -> None:
@@ -244,6 +270,7 @@ def run_reject(direction: str, day: date, booking_price_cents: int | None) -> in
         print(f"Rejected {direction} on {_day(day)} at {_money(price)}.")
         print("It won't count for 24 hours, or until the calendar shows something else.")
         print("If it's still there after that, you'll get one alert to recheck it.")
+        export_history(database)
         update_report(database, load_config())
     return 0
 
@@ -252,6 +279,7 @@ def run_unreject(direction: str, day: date) -> int:
     with closing(open_database()) as database:
         price = store.unreject_fare(database, direction, day)
         print(f"{direction} on {_day(day)} at {_money(price)} counts again.")
+        export_history(database)
         update_report(database, load_config())
     return 0
 
@@ -265,9 +293,11 @@ def run_rebuild() -> int:
     print(f"Rebuilt {store.DB_PATH} with {count} checks.")
     if old:
         print(f"The old database is now {old}")
-    print("The CSV files don't have failed checks, sent alerts or rejected prices.")
-    print("If a wrong price is back, reject it again.")
+    print("The CSV files don't have failed checks or sent alerts.")
     with closing(open_database()) as database:
+        rejections = store.open_rejections(database)
+        print(f"Rejections still in force: {len(rejections)}")
+        print_rejections(rejections)
         update_report(database, load_config())
     return 0
 
@@ -429,6 +459,14 @@ def print_date_counts(calendar: FareCalendar, config: Config) -> None:
     for month in sorted(out_months | back_months):
         print(f"  {month}  {out_months[month]:>10}  {back_months[month]:>10}")
     print(f"  Total    {out_months.total():>10}  {back_months.total():>10}")
+
+
+def _describe_problem(error: Exception) -> str:
+    if isinstance(error, ConfigError):
+        return f"Problem in config.toml: {error}"
+    if isinstance(error, sqlite3.Error):
+        return f"Problem with the saved history: {error}"
+    return f"Unexpected problem: {type(error).__name__}: {error}"
 
 
 def _date_argument(text: str) -> date:

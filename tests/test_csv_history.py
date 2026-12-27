@@ -2,20 +2,31 @@
 
 import contextlib
 import io
+import random
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_alerts import CONFIG, NOW, calendar
+from tests.test_reject import MAY_5, may
 from tracker import __main__ as commands
 from tracker import csv_history, store
-from tracker.csv_history import HistoryError, export_checks, rebuild_database
+from tracker.config import load_config
+from tracker.csv_history import (
+    HistoryError,
+    export_checks,
+    export_rejections,
+    rebuild_database,
+)
+from tracker.notify import NotificationError
+from tracker.source import CheckFailed
 
 
-class CsvHistory(unittest.TestCase):
+class TemporaryFiles(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -56,6 +67,8 @@ class CsvHistory(unittest.TestCase):
             result = commands.run_check(CONFIG)
         return result, show.call_args and show.call_args.args, output.getvalue()
 
+
+class CsvHistory(TemporaryFiles):
     def test_each_check_is_appended_to_the_file_for_its_month(self):
         last_of_december = datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)
         self.save(calendar(apr=600))
@@ -85,7 +98,7 @@ class CsvHistory(unittest.TestCase):
         self.assertEqual(result, 0)
         title, text, _ = message  # one notification, with the news first
         self.assertEqual(title, "HiSky: 1 fare update")
-        self.assertRegex(text, r"^Apr new overall low €550\.00.*\nCouldn't add this check")
+        self.assertRegex(text, r"^Apr new overall low €550\.00.*\nCouldn't update the CSV history")
         self.assertIn("Couldn't update the CSV history", output)
         self.assertEqual(self.december.read_bytes(), before)
         self.assertEqual(list(self.folder.glob("*.tmp")), [])
@@ -221,12 +234,12 @@ class CsvHistory(unittest.TestCase):
         ):
             self.assertEqual(commands.main(), 0)
             self.assertIn("with 1 checks", output.getvalue())
-            self.assertIn("reject it again", output.getvalue())
+            self.assertIn("Rejections still in force: 0", output.getvalue())
             self.december.write_text("nonsense")
             self.assertEqual(commands.main(), 1)
         self.assertIn("Nothing rebuilt", output.getvalue())
 
-    def test_a_wrong_price_can_be_rejected_again_after_a_rebuild(self):
+    def test_without_a_rejections_file_a_wrong_price_can_be_rejected_again(self):
         self.save(calendar(apr=600))
         self.save(calendar(apr=500), NOW + timedelta(days=1))
         self.export()
@@ -236,6 +249,308 @@ class CsvHistory(unittest.TestCase):
             store.reject_fare(database, store.OUTBOUND, day, 30000, NOW)
             lows = [check.lows for check in store.month_lows(database, CONFIG, 99)]
         self.assertEqual(lows, [{"2027-04": 60000}, {}])
+
+
+class RejectionsInCsv(TemporaryFiles):
+    """Prices are for JFK-OTP on May 5. 247 is wrong, 303 is right."""
+
+    def check(self, price, hours):
+        self.save(may(price), NOW + timedelta(hours=hours))
+
+    def fail_check(self, hours):
+        self.save(None, NOW + timedelta(hours=hours), "offline")
+
+    def reject(self, hours, price=30300):
+        with contextlib.closing(store.open_database()) as database:
+            when = NOW + timedelta(hours=hours)
+            store.reject_fare(database, store.OUTBOUND, MAY_5, price, when)
+
+    def export(self):
+        with contextlib.closing(store.open_database()) as database:
+            export_checks(database)
+            export_rejections(database)
+
+    def rejections(self):
+        """Every rejection, with check times instead of numbers."""
+        with contextlib.closing(store.open_database()) as database:
+            times = {row["id"]: row["checked_at"] for row in store.all_checks(database)}
+            return [
+                (*row[:5], times[row[5]], times.get(row[6]), row[7])
+                for row in database.execute(
+                    "SELECT direction, flight_date, price_cents, booking_price_cents,"
+                    " rejected_at, first_check_id, ended_check_id, end_reason"
+                    " FROM rejected_fares ORDER BY id"
+                )
+            ]
+
+    def lows(self):
+        with contextlib.closing(store.open_database()) as database:
+            return [
+                check.lows.get("2027-05")
+                for check in store.month_lows(database, CONFIG, 999)
+            ]
+
+    def assert_no_check_is_covered_twice(self):
+        with contextlib.closing(store.open_database()) as database:
+            rows = store.date_history(database, MAY_5, 999)
+            keys = [(row["id"], row["direction"]) for row in rows]
+            self.assertEqual(len(keys), len(set(keys)))
+            wrong = database.execute(
+                "SELECT COUNT(*) FROM fares JOIN rejected_fares AS rejected"
+                f" ON {store.REJECTION_COVERS_FARE}"
+                " WHERE fares.price_cents IS NOT rejected.price_cents"
+            ).fetchone()[0]
+            self.assertEqual(wrong, 0)  # only the rejected price is ever left out
+
+    def test_an_old_wrong_price_no_longer_hides_a_real_drop_after_a_rebuild(self):
+        # The case that couldn't be repaired: the calendar has moved on.
+        self.check(30300, 0)
+        self.check(24700, 12)
+        self.reject(13)
+        self.fail_check(20)
+        self.check(30300, 24)
+        self.export()
+        before = self.rejections()
+        self.path.unlink()
+        rebuild_database(NOW)
+        self.assertEqual(self.rejections(), before)
+        self.assertEqual(self.lows(), [60300, 70000, 60300])
+        text = self.run_check(may(28000), NOW + timedelta(hours=36))[1][1]
+        self.assertIn("May new overall low €580.00", text)
+
+    # Four separate tests, so that they can run at the same time.
+    def test_random_histories_1(self):
+        self.compare_random_histories(range(15))
+
+    def test_random_histories_2(self):
+        self.compare_random_histories(range(15, 30))
+
+    def test_random_histories_3(self):
+        self.compare_random_histories(range(30, 45))
+
+    def test_random_histories_4(self):
+        self.compare_random_histories(range(45, 60))
+
+    def compare_random_histories(self, seeds):
+        """Everything must be the same after a rebuild."""
+        # Only May, and without waiting for the disk, to keep 60 histories quick.
+        connect = sqlite3.connect
+
+        def connect_without_waiting(path):
+            database = connect(path)
+            database.execute("PRAGMA synchronous = OFF")
+            return database
+
+        self.enterContext(
+            patch.object(store.sqlite3, "connect", connect_without_waiting)
+        )
+        config = replace(
+            CONFIG, earliest_departure=date(2027, 5, 1), latest_return=date(2027, 5, 31)
+        )
+        for seed in seeds:
+            with self.subTest(seed):
+                self.delete_files()
+                chance = random.Random(seed)
+                with contextlib.closing(store.open_database()) as database:
+                    for hour in range(0, 200, 8):
+                        self.random_step(database, config, chance, hour)
+                    export_checks(database)
+                    export_rejections(database)
+                before = (self.rejections(), self.lows())
+                rebuild_database(NOW)
+                self.assertEqual((self.rejections(), self.lows()), before)
+                self.assert_no_check_is_covered_twice()
+
+    def random_step(self, database, config, chance, hour):
+        """One check, and perhaps a rejection, a take-back and an export."""
+        when = NOW + timedelta(hours=hour)
+        if chance.random() < 0.15:
+            store.save_check(database, config, when, None, "offline")
+        else:
+            price = chance.choice([24700, 24700, 30300, None])
+            store.save_check(database, config, when, may(price))
+        with contextlib.suppress(store.RejectError):
+            if chance.random() < 0.4:
+                price = chance.choice([None, 31000])
+                when += timedelta(hours=1)
+                store.reject_fare(database, store.OUTBOUND, MAY_5, price, when)
+            if chance.random() < 0.15:
+                store.unreject_fare(database, store.OUTBOUND, MAY_5)
+        if chance.random() < 0.7:  # some exports fail
+            export_checks(database)
+            export_rejections(database)
+
+    def delete_files(self):
+        for folder in (self.path.parent, self.folder):
+            if folder.exists():
+                for path in folder.iterdir():
+                    path.unlink()
+
+    def test_a_new_empty_database_cannot_wipe_the_file(self):
+        self.check(24700, 0)
+        self.reject(1)
+        self.export()
+        self.path.unlink()
+        self.check(24700, 12)
+        self.export()
+        self.assertEqual(self.rejections(), [])
+        rebuild_database(NOW)
+        self.assertEqual(len(self.rejections()), 1)
+        self.assertEqual(self.lows(), [70000, 70000])
+
+    def test_rejecting_again_in_a_new_database_does_not_overlap(self):
+        self.check(24700, 0)
+        self.reject(1)
+        self.export()
+        self.path.unlink()
+        self.check(24700, 12)
+        self.reject(13, 31000)
+        self.export()
+        rebuild_database(NOW)
+        self.assert_no_check_is_covered_twice()
+        self.assertEqual(self.lows(), [70000, 70000])
+        with contextlib.closing(store.open_database()) as database:
+            (row,) = store.open_rejections(database)
+        self.assertEqual(row["booking_price_cents"], 31000)
+
+    def test_a_rejection_the_file_still_has_open_ends_where_it_should(self):
+        for price, hours, reason in ((30300, 12, "changed"), (24700, 30, "expired")):
+            with self.subTest(reason):
+                self.delete_files()
+                self.check(24700, 0)
+                self.reject(1)
+                self.export()
+                self.check(price, hours)
+                with contextlib.closing(store.open_database()) as database:
+                    export_checks(database)  # but rejections.csv was locked
+                rebuild_database(NOW)
+                self.assertEqual(self.rejections()[0][-1], reason)
+                self.assert_no_check_is_covered_twice()
+
+    def test_rejections_for_checks_that_are_not_in_the_files(self):
+        self.check(30300, 0)
+        self.export()
+        self.check(24700, 12)
+        self.reject(13)
+        self.check(30300, 24)
+        with contextlib.closing(store.open_database()) as database:
+            export_rejections(database)  # but the fares file was locked
+        rebuild_database(NOW)
+        self.assertEqual((self.rejections(), self.lows()), ([], [60300]))
+
+    def test_the_file_is_only_written_when_something_changed(self):
+        self.check(24700, 0)
+        self.export()
+        path = self.folder / "rejections.csv"
+        self.assertFalse(path.exists())
+        self.reject(1)
+        self.export()
+        with patch.object(csv_history, "_replace") as write:
+            self.export()
+        write.assert_not_called()
+
+    def test_a_damaged_file_changes_nothing(self):
+        self.check(24700, 0)
+        self.reject(1)
+        self.export()
+        path = self.folder / "rejections.csv"
+        good, before = path.read_text(), self.path.read_bytes()
+        for bad in (
+            good.replace("price_cents", "price", 1),
+            good.replace("24700", "247.00"),
+            good.replace("JFK-OTP", "JFK-LHR"),
+            good.replace("2027-05-05", "5/5/2027"),
+            good.replace("30300", "0"),
+            good.rstrip()[:-20],
+        ):
+            with self.subTest(bad):
+                path.write_text(bad)
+                with self.assertRaises(HistoryError):
+                    rebuild_database(NOW)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_reject_commands_save_it_at_once(self):
+        self.check(24700, 0)
+        path = self.folder / "rejections.csv"
+        with (
+            patch.object(commands, "load_config", return_value=CONFIG),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            commands.run_reject(store.OUTBOUND, MAY_5, 30300)
+            self.assertIn(",24700,30300,", path.read_text())
+            commands.run_unreject(store.OUTBOUND, MAY_5)
+        self.assertIn("unrejected", path.read_text())
+
+    def test_one_locked_file_does_not_stop_the_other(self):
+        self.check(24700, 0)
+        self.reject(1)
+        self.export()
+        with self.december.open():
+            result, message, _ = self.run_check(may(30300), NOW + timedelta(hours=12))
+        self.assertEqual(result, 0)
+        self.assertIn("Couldn't update the CSV history", message[1])
+        self.assertIn("changed", (self.folder / "rejections.csv").read_text())
+
+
+class ChecksThatCannotRun(TemporaryFiles):
+    def main(self, config_text=None, show_error=None, **patches):
+        """Run the check command with a real config file."""
+        config = self.path.parent.parent / "config.toml"
+        config.write_text(config_text or Path("config.toml").read_text("utf-8"), "utf-8")
+        output = io.StringIO()
+        with (
+            patch("sys.argv", ["tracker", "check"]),
+            patch.object(commands, "load_config", lambda: load_config(config)),
+            patch.object(commands, "get_calendar", **patches),
+            patch.object(commands, "show", side_effect=show_error) as show,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+        ):
+            try:
+                result = commands.main()
+            except Exception as error:
+                result = error
+        return result, [call.args for call in show.call_args_list], output.getvalue()
+
+    def test_a_typo_in_the_config_notifies_every_time(self):
+        text = Path("config.toml").read_text("utf-8")
+        for bad, reason in (
+            (text.replace("min_nights", "min_nigths"), "min_nigths isn't a setting"),
+            (text.replace("2027-03-29", "2027-3-29"), "Can't read config.toml"),
+        ):
+            for _ in range(2):
+                result, shown, _ = self.main(bad)
+                self.assertEqual((result, len(shown)), (1, 1))
+                title, message, small_print = shown[0]
+                self.assertEqual(title, "HiSky check didn't finish")
+                self.assertIn(reason, message)
+                self.assertIn("miss fare alerts", small_print)
+        log = self.path.with_name("alerts.log").read_text("utf-8")
+        self.assertEqual(log.count("Problem in config.toml"), 4)
+        self.assertFalse(self.path.exists())  # no check was saved
+
+    def test_a_damaged_database_notifies(self):
+        self.path.parent.mkdir()
+        self.path.write_text("this is not a database, " * 50)
+        result, shown, _ = self.main()
+        self.assertEqual((result, len(shown)), (1, 1))
+        self.assertIn("Problem with the saved history", shown[0][1])
+
+    def test_a_bug_notifies_and_still_shows_the_details(self):
+        result, shown, _ = self.main(side_effect=KeyError("price"))
+        self.assertIsInstance(result, KeyError)
+        self.assertIn("Unexpected problem: KeyError", shown[0][1])
+
+    def test_a_site_that_is_down_keeps_its_own_rule(self):
+        counts = [len(self.main(side_effect=CheckFailed("offline"))[1]) for _ in range(4)]
+        self.assertEqual(counts, [0, 0, 1, 0])
+
+    def test_if_the_notification_fails_too_the_log_has_it(self):
+        result, _, output = self.main("[trip", NotificationError("turned off"))
+        self.assertEqual(result, 1)
+        self.assertIn("Problem in config.toml", output)
+        log = self.path.with_name("alerts.log").read_text("utf-8")
+        self.assertIn("NOT SHOWN: turned off", log)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,8 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - `data/fares.db` is what the tracker uses. `history/*.csv` is a copy of the fares from
   successful checks, identified by `checked_at`. Keep the `no_flight` rows: the alert
   for new dates needs them after a rebuild.
+- `history/rejections.csv` is merged, not replaced: rejections missing from the current
+  database stay in the file, so a new empty database can't wipe them.
 - A failed export warns the user but never fails the check. Never commit or push
   `history/` automatically.
 - Lows are calculated from `fares` with the current `config.toml`, not stored.
@@ -58,6 +60,8 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 
 - Each departure month has its own low, so a cheap April can't hide a drop in July.
 - Send at most one notification per check.
+- A scheduled check that can't run must notify the user every time. A site that can't be
+  reached is different: it is saved as `check_failed` and alerts once after 3 in a row.
 - A duplicate alert is better than a missed one. Mark a check as handled only after
   Windows confirms the notification.
 

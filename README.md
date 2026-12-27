@@ -88,7 +88,8 @@ Rejected the wrong fare? Take it back:
 
 This adds a Windows scheduled task that checks at 8:00 and 20:00 while you are signed
 in. If the computer was off, it checks soon after it is on again. A small window
-appears while it runs.
+appears while it runs. If a check can't run, for example because of a typo in
+`config.toml`, you get a notification with the reason.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\register_task.ps1
@@ -112,8 +113,8 @@ To make a new `data/fares.db` from the CSV files:
 .\.venv\Scripts\python.exe -m tracker rebuild
 ```
 
-The old database is renamed, not deleted. Failed checks, sent alerts and rejected
-prices aren't in the CSV files, so reject wrong prices again after a rebuild.
+The old database is renamed, not deleted. Prices you rejected are restored from
+`history/rejections.csv`. Failed checks and sent alerts aren't in the CSV files.
 
 ## Tests
 
