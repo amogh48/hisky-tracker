@@ -51,6 +51,9 @@ fare, no extras. It runs locally on Windows. See README.md for the commands.
 - Keep `fare_found`, `no_flight`, `sold_out` and `check_failed` apart. A failed check
   says nothing about whether flights exist.
 - If the page can't be read completely, fail the check. Don't skip dates silently.
+- A page can be readable and still be missing flights. If at least 10% of the listed
+  flights (and at least 5) are gone since the last handled check, warn, but don't fail
+  the check. A real schedule cut would make every later check fail.
 - Money is stored as whole euro cents, and times as UTC.
 - `data/fares.db` is what the tracker uses. `history/*.csv` is a copy of the fares from
   successful checks, identified by `checked_at`. Keep the `no_flight` rows: the alert

@@ -23,7 +23,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from . import csv_history, store
-from .alerts import Alert, find_alerts, find_failure_alert
+from .alerts import Alert, find_alerts, find_failure_alert, find_missing_flights
 from .config import Config, ConfigError, load_config
 from .demo import SCENARIOS, run_scenario
 from .notify import NotificationError, build_message, show, write_log
@@ -196,10 +196,10 @@ def run_check(config: Config) -> int:
         print_rejections(rejections)
         print(f"Saved as check {check_id}.")
         # Export first, so that a problem can go in this check's one notification.
-        warnings = export_history(database)
+        warnings = find_missing_flights(database, check_id) + export_history(database)
         alerts = find_alerts(database, config, check_id, calendar, trips)
         send_alerts(database, check_id, checked_at, alerts, warnings)
-        if not alerts:
+        if not alerts and not warnings:
             print("Nothing new to tell you about.")
         update_report(database, config)
     return 0
@@ -258,7 +258,7 @@ def send_alerts(
     The check is already saved, but only marked as handled at the very end. If the
     process dies in between, the next check compares prices as if this one never
     happened. That can repeat an alert, but doesn't skip news that is still true.
-    Warnings about the tracker itself are shown too, but aren't part of the history.
+    Warnings are shown too, but they aren't saved in the database.
     """
     messages = [*alerts, *(warnings or [])]
     if messages:

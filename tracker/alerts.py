@@ -15,12 +15,18 @@ from .pairs import Trip, cheapest_by_month
 from .source import FareCalendar
 
 
+# Warn when this many flights disappear between two checks. A month is about 14% of the
+# calendar, so a canceled month counts, but a few flights sold or moved don't.
+MISSING_FLIGHTS = 5
+MISSING_SHARE = 0.1
 MAX_SAME_PRICE = 3  # name this many other date pairs, and count them beyond that
 
 
 @dataclass(frozen=True)
 class Alert:
-    kind: str  # "price", "new_dates" or "failures"
+    # "price", "new_dates" or "failures". Problems that aren't saved in the database
+    # are "missing", "warning" or "stopped".
+    kind: str
     text: str
     detail: str = ""  # for the log, and the notification if there's room
     month: str | None = None
@@ -79,6 +85,23 @@ def find_failure_alert(
     checks = "check" if failures == 1 else f"{failures} checks"
     text = f"The last {checks} failed, so prices may be out of date"
     return [Alert("failures", text, f"Latest reason: {reason}")]
+
+
+def find_missing_flights(database: sqlite3.Connection, check_id: int) -> list[Alert]:
+    """A warning when a large part of the calendar disappears.
+
+    The page can be readable and still incomplete, or HiSky may have cut flights. The
+    prices that are left still count, so this doesn't fail the check.
+    """
+    flights = store.flights_still_listed(database, check_id)
+    missing = sorted(day for day, is_listed in flights if not is_listed)
+    if len(missing) < max(MISSING_FLIGHTS, MISSING_SHARE * len(flights)):
+        return []
+    first, last = f"{missing[0]:%b %Y}", f"{missing[-1]:%b %Y}"
+    months = first if first == last else f"{first} to {last}"
+    text = f"{len(missing)} of {len(flights)} flights are gone from the calendar ({months})"
+    detail = "HiSky may have cut them, or the page was incomplete"
+    return [Alert("missing", text, detail)]
 
 
 def _recheck_alerts(database: sqlite3.Connection, check_id: int) -> list[Alert]:

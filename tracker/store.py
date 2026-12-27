@@ -565,6 +565,31 @@ def dates_never_on_sale(
     return {(row["direction"], row["flight_date"]) for row in rows}
 
 
+def flights_still_listed(
+    database: sqlite3.Connection, check_id: int
+) -> list[tuple[date, bool]]:
+    """Each flight that the last handled check listed, and if this check has it too.
+
+    Sold-out flights are listed. Dates that have passed since are left out, because
+    a check only saves dates from its own day on.
+    """
+    rows = database.execute(
+        """
+        SELECT flight_date, now.result != 'no_flight' AS is_listed
+        FROM fares AS before JOIN fares AS now USING (direction, flight_date)
+        WHERE now.check_id = :id AND before.result IN ('fare_found', 'sold_out')
+          AND before.check_id = (
+              SELECT MAX(id) FROM checks
+              WHERE result = 'ok' AND handled = 1 AND id < :id
+          )
+        """,
+        {"id": check_id},
+    )
+    return [
+        (date.fromisoformat(row["flight_date"]), bool(row["is_listed"])) for row in rows
+    ]
+
+
 def failures_in_a_row(database: sqlite3.Connection) -> tuple[int, bool]:
     """Failed checks since the last one that worked, and if you've been told."""
     row = database.execute(

@@ -59,6 +59,9 @@ A price alert also says which flight dropped, so you know what to check on HiSky
 the Apr 5 return dropped" means that no other flight in the calendar got cheaper. Be
 extra careful with those: the first wrong prices looked like that.
 
+You also get a warning when at least 10% of the flights disappear from the calendar at
+once. HiSky may have cut them, or the page may have been incomplete.
+
 The full list is kept in `data/alerts.log`. Try it with made-up data:
 
 ```powershell
